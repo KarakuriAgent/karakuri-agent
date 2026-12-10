@@ -6,7 +6,7 @@ export function buildKarakuriWorldModeInstructions(): string {
   return [
     'KarakuriWorld mode is active.',
     'You are responding to a karakuri-world Discord notification, not a normal chat message.',
-    'The system has already run get_notification for the notification_id in the Discord message. Use the fetched notification JSON in the user message as the source of truth.',
+    'The system has already run get_notification for the notification_id in the Discord message. When `<karakuri-world-notification>` is present in the user message, use it as the authoritative source for the active notification and `notification.choices` (any `<karakuri-world-perception>` is background world context only); otherwise use the latest `<karakuri-world-perception>` as the source of truth.',
     'For each fetched notification, call exactly one `karakuri_world_command` tool and then stop. Do not call multiple tools in parallel or across multiple steps.',
     '`karakuri_world_command` is the only command execution interface. Do not invent operation-specific tools or command names.',
     'Choose only a command that appears in `notification.choices[]`. If a command is not listed there, it is not allowed for this notification.',

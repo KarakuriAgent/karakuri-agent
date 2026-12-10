@@ -1,4 +1,4 @@
-import { generateText, stepCountIs, type LanguageModel, type ModelMessage } from 'ai';
+import { InvalidToolInputError, NoSuchToolError, generateText, stepCountIs, type LanguageModel, type ModelMessage, type ToolSet } from 'ai';
 
 import type { Config } from '../config.js';
 import type { IActionLedgerStore } from '../life/action-ledger.js';
@@ -29,6 +29,7 @@ import { formatEpisodesForPrompt, type EpisodeRetrievalService } from '../life/r
 import { createConfiguredOpenAiModelFactory, type LlmModelSelector } from '../llm/model-selector.js';
 import { createNoThinkingFetch, noThinkingProviderOptions } from '../llm/no-thinking-fetch.js';
 import { isRepetitiveToolCallError } from '../llm/repetitive-tool-call-error.js';
+import { summarizeGenerateTextCacheUsage } from '../llm/usage.js';
 import type { IMessageSink, ISchedulerStore } from '../scheduler/types.js';
 import { SESSION_SCHEMA_VERSION } from '../session/manager.js';
 import type { ISessionManager, SessionData } from '../session/types.js';
@@ -39,6 +40,7 @@ import type { ISkillStore, SkillDefinition, SkillFilterOptions } from '../skill/
 import type { IUserStore, UserAlias, UserRecord } from '../user/types.js';
 import { formatDateTimeInTimezone } from '../utils/date.js';
 import { createLogger } from '../utils/logger.js';
+import { estimateMessageTokens, serializeForTokenCounting } from '../utils/token-counter.js';
 import {
   buildKarakuriWorldModeInstructions,
   KARAKURI_WORLD_COMMAND_TOOL_NAME,
@@ -52,13 +54,19 @@ import {
   createKarakuriWorldTools,
   extractKarakuriWorldCurrentNode,
   fetchKarakuriWorldNotification,
+  formatKarakuriWorldAllowedCommands,
   isKarakuriWorldNotificationFetchError,
+  normalizeAllowedCommands,
   type KarakuriWorldNotificationResponse,
 } from './tools/karakuri-world.js';
 import type { IPromptContextStore } from './prompt-context.js';
 import {
+  attachTurnContextToMessages,
   buildSystemPrompt,
+  buildTurnContext,
+  buildUserProfileSection,
   countAdditionalContextTokens,
+  sanitizeReservedPromptTags,
   sanitizeTagContent,
   type SkillContextEntry,
 } from './prompt.js';
@@ -67,6 +75,38 @@ const logger = createLogger('Agent');
 
 const DEFAULT_RECENT_TURN_COUNT = 4;
 const DEFAULT_KARAKURI_WORLD_MODE_RESPONSE = '(行動完了)';
+/**
+ * セッション別のインメモリ append-only KV 履歴キャッシュの上限数（LRU 追い出し）。
+ * ハイブリッド SSM / Gated DeltaNet 等のモデルでは途中の `<turn-context>` を次ターンで
+ * 剥がすと全会話履歴の KV キャッシュが `system` 境界まで巻き戻るため、ディスク上の
+ * `session.messages` はクリーンなまま保ちつつ、LLM に送る履歴をインメモリで
+ * 厳密 append-only に維持する。
+ */
+const MAX_SESSION_KV_CACHE_ENTRIES = 64;
+/** デルタ省略が続いてもモデルの最新状態認識が落ちないよう N ターンごとに全セクションを再注入する */
+const DELTA_REFRESH_INTERVAL = 8;
+
+interface DeltaSectionSnapshot {
+  currentDateTime: string | null;
+  userProfileKey: string | null;
+  innerState: string | null;
+  drives: string | null;
+  prospects: string | null;
+  hadExternalProspects: boolean;
+  phoneStatus: string | null;
+  episodicMemory: string | null;
+  kwPerception: string | null;
+  recentAttempts: string | null;
+}
+
+interface SessionKvCacheState {
+  summary: string | null;
+  persistedCount: number;
+  lastPersistedSignature: string | null;
+  messages: ModelMessage[];
+  turnsSinceFullRefresh: number;
+  lastSections: DeltaSectionSnapshot | null;
+}
 
 export interface AgentLifecycleCallbacks {
   onThinking(): void;
@@ -76,7 +116,20 @@ export interface AgentLifecycleCallbacks {
 
 export interface HandleMessageOptions {
   lifecycle?: AgentLifecycleCallbacks | undefined;
+  /** Static runtime instructions placed in the system prompt (e.g. HEARTBEAT.md, CRON.md). */
   extraSystemPrompt?: string | undefined;
+  /**
+   * Ephemeral per-turn dynamic context (e.g. `<current-activity>`, `<prospects>`, `<send-intent>`).
+   * Attached to the latest user message at LLM call time only (not persisted to session history)
+   * so `system` and `session.messages` remain prefix-cacheable across turns.
+   */
+  turnContext?: string | undefined;
+  /**
+   * When true, system/admin tools and system-only skills are withheld even if `userId === 'system'`.
+   * Used for proactive messages on user Discord threads so `tools` and `system` stay byte-identical
+   * with normal turns on non-admin user threads (preserving KV prefix cache and least privilege).
+   */
+  restrictToUserTools?: boolean | undefined;
   userId?: string | undefined;
   /**
    * M8: メッセージの実際の到着時刻。未読キュー経由の遅延処理で、一次資料
@@ -177,6 +230,7 @@ export class KarakuriAgent implements IAgent {
   private readonly modelFactory: (selector: LlmModelSelector) => LanguageModel;
   private readonly noThinkingModelFactory: (selector: LlmModelSelector) => LanguageModel;
   private readonly keepRecentTurns: number;
+  private readonly sessionKvCache = new Map<string, SessionKvCacheState>();
 
   constructor({
     config,
@@ -348,8 +402,9 @@ export class KarakuriAgent implements IAgent {
         ]);
 
     const isSystemUser = userId === 'system';
-    const hasAdminAccess = hasAdminToolAccess(userId, this.config.adminUserIds ?? []);
-    const includeSystemOnly = isSystemUser || hasAdminAccess;
+    const restrictToUserTools = options?.restrictToUserTools === true;
+    const hasAdminAccess = !restrictToUserTools && hasAdminToolAccess(userId, this.config.adminUserIds ?? []);
+    const includeSystemOnly = !restrictToUserTools && (isSystemUser || hasAdminAccess);
     const configuredSnsList = this.config.snsList ?? (this.config.sns != null ? [this.config.sns] : []);
     const useLegacySnsSkill = this.config.snsList == null && this.config.sns != null;
     const builtinSkills = !isKarakuriWorldMode && configuredSnsList.length > 0 && includeSystemOnly
@@ -435,7 +490,7 @@ export class KarakuriAgent implements IAgent {
       const runtimeSkillStore = builtinSkills.length > 0 && visibleSkills.length > 0
         ? createStaticSkillStore(visibleSkills)
         : undefined;
-      // ループ警告は trusted 側（システム生成の決定論テキスト）で注入する。
+      // ループ警告はシステム生成の決定論テキストとして <turn-context> 末尾（untrusted タグ外）に注入する。
       // untrusted コンテンツを引用しない形式（loop-detector.ts 参照）
       const loopWarning = isKarakuriWorldMode && this.config.loopWarningEnabled && this.loopDetector != null && userId != null
         ? this.loopDetector.buildWarning(kwChannel(userId))
@@ -487,38 +542,49 @@ export class KarakuriAgent implements IAgent {
         : null;
       // 欲求・飽き圧の注入（M5）: KW 行動選択 + M6 で heartbeat / SNS ループへ拡大
       //（system turn では話題偏り検出も含める）
-      const drivesSection = this.config.drivesInjectionEnabled
+      const drivesApplicable = this.config.drivesInjectionEnabled
         && this.innerStateService != null
-        && (isKarakuriWorldMode || isSystemUser)
+        && (isKarakuriWorldMode || isSystemUser);
+      const drivesSection = drivesApplicable
         ? await this.buildDrivesSection(receivedAt, { includeTopicBias: isSystemUser })
         : null;
       // 展望記憶の注入（M5・KW 通知駆動）: 近い予定・果たしていない約束を行動選択・割り込み判断の材料に
-      const prospectsSection = this.config.prospectsInjectionEnabled
+      const prospectsApplicable = this.config.prospectsInjectionEnabled
         && this.prospectStore != null
-        && isKarakuriWorldMode
+        && isKarakuriWorldMode;
+      const prospectsSection = prospectsApplicable
         ? await this.buildProspectsSection()
         : null;
       // スマホ未読メタ情報（M8）: 件数のみのシステム由来テキスト（本文は入れない）。
       // check_phone を選ぶ動機を供給する
-      const phoneStatusSection = isKarakuriWorldMode && this.phoneIntegration != null
-        ? await this.phoneIntegration.buildStatusSection()
+      const phoneStatusApplicable = isKarakuriWorldMode && this.phoneIntegration != null;
+      const phoneStatusSection = phoneStatusApplicable
+        ? await this.phoneIntegration!.buildStatusSection()
         : null;
-      const combinedExtraSystemPrompt = [
-        options?.extraSystemPrompt,
-        isKarakuriWorldMode ? buildKarakuriWorldModeInstructions() : undefined,
-        loopWarning,
-        failureWarning,
+      const modeInstructions = isKarakuriWorldMode ? buildKarakuriWorldModeInstructions() : undefined;
+      const staticSkillContexts: SkillContextEntry[] = autoLoadedSkillContexts.map(({ name, content }) => ({
+        name,
+        content,
+      }));
+      const kwAllowedCommands = isKarakuriWorldMode && karakuriWorldNotification != null
+        ? normalizeAllowedCommands(karakuriWorldNotification.notification.choices.map((choice) => choice.command))
+        : [];
+      const kwAllowedCommandsSection = isKarakuriWorldMode
+        ? formatKarakuriWorldAllowedCommands(kwAllowedCommands)
+        : null;
+      const turnContextSections = [
+        options?.turnContext,
         innerStateSection,
-        selfImageSection,
         drivesSection,
         prospectsSection,
         phoneStatusSection,
         episodicMemorySection,
         kwPerceptionSection,
+        kwAllowedCommandsSection,
         kwRecentAttemptsSection,
-      ]
-        .filter((value): value is string => value != null && value.trim().length > 0)
-        .join('\n\n');
+        loopWarning,
+        failureWarning,
+      ];
       const promptOverrides: Pick<import('./prompt.js').BuildSystemPromptOptions, 'includeSkillList' | 'includeToolGuidance' | 'includeSkillActivity'> = isKarakuriWorldMode
         ? {
             includeSkillList: false,
@@ -531,6 +597,8 @@ export class KarakuriAgent implements IAgent {
         agentInstructions: promptContext.agentInstructions,
         currentDateTime,
         rules: promptContext.rules,
+        modeInstructions,
+        selfImage: selfImageSection,
         ...(shouldIncludeUserProfile
           ? {
               userName: promptUserName ?? userName,
@@ -547,54 +615,113 @@ export class KarakuriAgent implements IAgent {
         hasUserLookup,
         hasPostMessage,
         hasManageCron,
-        extraSystemPrompt: combinedExtraSystemPrompt,
+        extraSystemPrompt: options?.extraSystemPrompt,
+        turnContextSections,
         ...promptOverrides,
       });
 
-      if (!ephemeral && this.sessionManager.needsSummarization(session, additionalTokens)) {
-        logger.info('Session needs summarization', { sessionId });
-        const summary = await this.summarizeSession(sessionId);
-        logger.info('Session summarized', { sessionId, summaryLength: summary.length });
-        session = await this.sessionManager.applySummary(
-          sessionId,
-          summary,
-          this.keepRecentTurns,
-        );
+      const preSummaryKvState = !ephemeral ? this.getSyncedKvCacheState(sessionId, session) : null;
+      const priorSessionMessages = session.messages.slice(0, -1);
+      const extraKvHistoryTokens = preSummaryKvState != null
+        ? Math.max(0, estimateMessageTokens(preSummaryKvState.messages) - estimateMessageTokens(priorSessionMessages))
+        : 0;
+
+      if (!ephemeral) {
+        const diskNeedsSummary = this.sessionManager.needsSummarization(session, additionalTokens);
+        if (!diskNeedsSummary && extraKvHistoryTokens > 0 && this.sessionManager.needsSummarization(session, additionalTokens + extraKvHistoryTokens)) {
+          // ディスク履歴単体では予算内だが KV ミラーの蓄積分（過去の <turn-context> 等）だけで
+          // 予算を超過する場合は、ディスク履歴を要約・切り詰めせずミラーのみを破棄して再エンコードに戻す。
+          logger.info('Resetting in-memory KV cache mirror to stay within token budget', {
+            sessionId,
+            additionalTokens,
+            extraKvHistoryTokens,
+          });
+          this.sessionKvCache.delete(sessionId);
+        } else if (diskNeedsSummary) {
+          logger.info('Session needs summarization', { sessionId });
+          const summary = await this.summarizeSession(sessionId);
+          logger.info('Session summarized', { sessionId, summaryLength: summary.length });
+          session = await this.sessionManager.applySummary(
+            sessionId,
+            summary,
+            this.keepRecentTurns,
+          );
+          this.sessionKvCache.delete(sessionId);
+        }
       }
+
+      const activeKvState = !ephemeral ? this.getSyncedKvCacheState(sessionId, session) : null;
+      const isFullRefresh = activeKvState == null
+        || activeKvState.lastSections == null
+        || activeKvState.turnsSinceFullRefresh >= DELTA_REFRESH_INTERVAL;
+
+      const deltaContextInput: DeltaTurnContextInput = {
+        currentDateTime,
+        shouldIncludeUserProfile,
+        userName: promptUserName ?? userName,
+        userId,
+        userProfile: promptUserProfile,
+        userAliasOf: promptUserAliasOf,
+        autoLoadedSkillContexts,
+        optionsTurnContext: options?.turnContext,
+        innerStateSection,
+        drivesApplicable,
+        drivesSection,
+        prospectsApplicable,
+        prospectsSection,
+        phoneStatusApplicable,
+        phoneStatusSection,
+        episodicMemorySection,
+        kwPerceptionSection,
+        kwAllowedCommandsSection,
+        kwRecentAttemptsSection,
+        loopWarning,
+        failureWarning,
+      };
+      const { turnContext, snapshot: deltaSnapshot } = buildDeltaTurnContext(
+        deltaContextInput,
+        activeKvState?.lastSections ?? null,
+        isFullRefresh,
+      );
 
       const lifecycle = options?.lifecycle;
       const systemPrompt = buildSystemPrompt({
         agentInstructions: promptContext.agentInstructions,
-        currentDateTime,
         rules: promptContext.rules,
-        ...(shouldIncludeUserProfile
-          ? {
-              userName: promptUserName ?? userName,
-              userId,
-              userProfile: promptUserProfile,
-              userAliasOf: promptUserAliasOf,
-            }
-          : {}),
+        modeInstructions,
+        selfImage: selfImageSection,
         summary: session.summary,
         skills: visibleSkills,
         autoLoadedSkills,
-        skillContexts: autoLoadedSkillContexts,
+        skillContexts: staticSkillContexts,
         skillActivityInstructions,
         hasWebSearch: this.config.braveApiKey != null,
         hasUserLookup,
         hasPostMessage,
         hasManageCron,
-        extraSystemPrompt: combinedExtraSystemPrompt,
+        extraSystemPrompt: options?.extraSystemPrompt,
         ...promptOverrides,
       });
+      const baseHistoryMessages = activeKvState != null
+        ? activeKvState.messages
+        : session.messages.slice(0, -1);
+      const latestUserMessage = session.messages[session.messages.length - 1];
+      const initialRequestMessages = latestUserMessage != null
+        ? [...baseHistoryMessages, ...attachTurnContextToMessages([latestUserMessage], turnContext)]
+        : baseHistoryMessages;
       logger.debug('Calling LLM', {
         sessionId,
         model: this.config.llmModel,
         provider: this.config.llmModelSelector.provider,
         api: this.config.llmModelSelector.api,
-        messageCount: session.messages.length,
+        messageCount: initialRequestMessages.length,
+        kvAppendOnly: activeKvState != null,
+        deltaTurnContext: !isFullRefresh,
       });
       logger.debug(`System prompt:\n${systemPrompt}`);
+      if (turnContext.length > 0) {
+        logger.debug(`Turn context:\n${turnContext}`);
+      }
       const kwCurrentNode = isKarakuriWorldMode && karakuriWorldNotification != null
         ? extractKarakuriWorldCurrentNode(karakuriWorldNotification)
         : null;
@@ -602,7 +729,7 @@ export class KarakuriAgent implements IAgent {
         ? createKarakuriWorldTools({
             ...this.config.karakuriWorld,
             notificationId: karakuriWorldNotification!.notification_id,
-            allowedCommands: karakuriWorldNotification!.notification.choices.map((choice) => choice.command),
+            allowedCommands: kwAllowedCommands,
             // 事前検証と失敗ストリーク（#103）
             expiresAt: karakuriWorldNotification!.expires_at,
             ...(kwCurrentNode != null ? { currentNode: kwCurrentNode } : {}),
@@ -628,7 +755,7 @@ export class KarakuriAgent implements IAgent {
           postMessageChannelIds: this.config.postMessageChannelIds,
           reportChannelId: this.config.reportChannelId,
           adminUserIds: this.config.adminUserIds,
-          userId,
+          userId: restrictToUserTools ? undefined : userId,
           userStore: this.userStore,
           ...(runtimeSkillStore != null
             ? { skillStore: runtimeSkillStore }
@@ -655,14 +782,74 @@ export class KarakuriAgent implements IAgent {
         });
       const disableThinking = isKarakuriWorldMode || !this.config.llmEnableThinking;
       const effectiveModelFactory = disableThinking ? this.noThinkingModelFactory : this.modelFactory;
+      const kwToolForRepair = isKarakuriWorldMode ? tools[KARAKURI_WORLD_COMMAND_TOOL_NAME] : undefined;
+      const kwRepairToolCall: Parameters<typeof generateText>[0]['experimental_repairToolCall'] = isKarakuriWorldMode
+        && kwToolForRepair != null
+        && kwAllowedCommands.length > 0
+        ? async ({ system: repairSystem, messages: repairMessages, toolCall, error }) => {
+            const isRepairable = (InvalidToolInputError.isInstance(error) && toolCall.toolName === KARAKURI_WORLD_COMMAND_TOOL_NAME)
+              || NoSuchToolError.isInstance(error);
+            if (!isRepairable) {
+              return null;
+            }
+            const sanitizedReason = sanitizeTagContent(error.message).slice(0, 500);
+            logger.warn('Repairing invalid KW tool call', {
+              sessionId,
+              toolName: toolCall.toolName,
+              reason: sanitizedReason,
+            });
+            const repairHint = [
+              '<tool-call-repair>',
+              `Your previous tool call was rejected: ${sanitizedReason}`,
+              `Call ${KARAKURI_WORLD_COMMAND_TOOL_NAME} again using strictly one of: ${kwAllowedCommands.map((c) => sanitizeTagContent(c).replace(/[<>]/g, '')).join(', ')}.`,
+              '</tool-call-repair>',
+            ].join('\n');
+            // execute を外したスキーマ専用ツールで再生成し、二重実行を防ぐ（実実行は外側の generateText が 1 回だけ行う）
+            const { execute: _omitExecute, ...schemaOnlyKwTool } = kwToolForRepair;
+            const schemaOnlyTools = {
+              [KARAKURI_WORLD_COMMAND_TOOL_NAME]: schemaOnlyKwTool,
+            } as ToolSet;
+            const repairResult = await this.generateTextFn({
+              model: effectiveModelFactory(this.config.llmModelSelector),
+              ...(typeof repairSystem === 'string' ? { system: repairSystem } : {}),
+              messages: attachTurnContextToMessages(repairMessages, repairHint),
+              tools: schemaOnlyTools,
+              toolChoice: { type: 'tool', toolName: KARAKURI_WORLD_COMMAND_TOOL_NAME },
+              stopWhen: stepCountIs(1),
+              ...(disableThinking ? { providerOptions: noThinkingProviderOptions(this.config.llmModelSelector.api) } : {}),
+            });
+            const repairUsage = summarizeGenerateTextCacheUsage(repairResult);
+            if (repairUsage != null) {
+              logger.info('LLM usage', {
+                sessionId,
+                mode: 'kw_repair',
+                steps: repairResult.steps.length,
+                ...repairUsage,
+              });
+            }
+            const repaired = repairResult.steps
+              .flatMap((step) => step.toolCalls)
+              .find((call) => call.toolName === KARAKURI_WORLD_COMMAND_TOOL_NAME && !isInvalidToolCall(call));
+            if (repaired == null) {
+              return null;
+            }
+            return {
+              type: 'tool-call' as const,
+              toolCallId: toolCall.toolCallId,
+              toolName: repaired.toolName,
+              input: JSON.stringify(repaired.input),
+            };
+          }
+        : undefined;
 
-      const buildGenerateTextArgs = (messages: ModelMessage[]): Parameters<typeof generateText>[0] => ({
+      const buildGenerateTextArgs = (requestMessages: ModelMessage[]): Parameters<typeof generateText>[0] => ({
         model: effectiveModelFactory(this.config.llmModelSelector),
         system: systemPrompt,
-        messages,
+        messages: requestMessages,
         tools,
         stopWhen: stepCountIs(isKarakuriWorldMode ? KW_MODE_MAX_STEPS : this.config.maxSteps),
         ...(isKarakuriWorldMode ? { toolChoice: { type: 'tool' as const, toolName: KARAKURI_WORLD_COMMAND_TOOL_NAME } } : {}),
+        ...(kwRepairToolCall != null ? { experimental_repairToolCall: kwRepairToolCall } : {}),
         ...(disableThinking ? { providerOptions: noThinkingProviderOptions(this.config.llmModelSelector.api) } : {}),
         ...(lifecycle != null
           ? {
@@ -679,17 +866,34 @@ export class KarakuriAgent implements IAgent {
           : {}),
       });
 
+      let retrySnapshot: DeltaSectionSnapshot | null = null;
       const generation = await this.generateTextWithRepetitiveToolCallRecovery(
         sessionId,
         ephemeral,
         buildGenerateTextArgs,
         session.messages,
+        initialRequestMessages,
+        (prunedMessages) => {
+          const full = buildDeltaTurnContext(deltaContextInput, null, true);
+          retrySnapshot = full.snapshot;
+          return attachTurnContextToMessages(prunedMessages, full.turnContext);
+        },
       );
       result = generation.result;
       if (generation.messages !== session.messages) {
         session = { ...session, messages: generation.messages };
+        this.sessionKvCache.delete(sessionId);
       }
 
+      const usageSummary = summarizeGenerateTextCacheUsage(result);
+      if (usageSummary != null) {
+        logger.info('LLM usage', {
+          sessionId,
+          mode: isKarakuriWorldMode ? 'kw' : (ephemeral ? 'ephemeral' : 'chat'),
+          steps: result.steps.length,
+          ...usageSummary,
+        });
+      }
       logger.debug('LLM responded', { sessionId, responseLength: result.text.length, stepCount: result.steps.length });
       for (const [i, step] of result.steps.entries()) {
         for (const toolCall of step.toolCalls) {
@@ -701,6 +905,31 @@ export class KarakuriAgent implements IAgent {
       }
       kwNotLoggedIn = isKarakuriWorldMode && hasKarakuriWorldNotLoggedIn(result);
       if (isKarakuriWorldMode && !kwNotLoggedIn) {
+        // AI SDK v6 では validate 失敗＋修復失敗時に例外を投げず invalid: true の tool-call を残して
+        // ステップを終了する。未実行の comment を Discord へ誤投稿しないようここで明示的に検知し、
+        // 失敗ストリークと failed_attempt を記録した上で例外として落とす。
+        const invalidKwCall = extractInvalidKarakuriWorldToolCall(result);
+        if (invalidKwCall != null) {
+          if (userId != null) {
+            this.loopDetector?.recordCommandFailure(kwChannel(userId));
+            void this.experienceRecorder?.record(normalizeKwFailedAttempt({
+              botId: userId,
+              command: invalidKwCall.command,
+              params: invalidKwCall.params,
+              ...(invalidKwCall.comment != null ? { comment: invalidKwCall.comment } : {}),
+              status: 'invalid_input',
+              hint: invalidKwCall.reason,
+              notificationId: karakuriWorldNotification!.notification_id,
+              receivedAt: new Date(),
+            }));
+          }
+          logger.error('KarakuriWorld tool call remained invalid after repair', {
+            sessionId,
+            command: invalidKwCall.command,
+            reason: invalidKwCall.reason,
+          });
+          throw new Error(`KarakuriWorld tool call failed validation: ${invalidKwCall.reason}`);
+        }
         assertSingleKarakuriWorldAction(result);
       }
       logger.debug(`Response text:\n${result.text}`);
@@ -711,18 +940,47 @@ export class KarakuriAgent implements IAgent {
           await this.sessionManager.addMessages(sessionId, [
             { role: 'assistant', content: 'OK' },
           ]);
+          this.sessionKvCache.delete(sessionId);
         }
       } else {
         assistantResponse = isKarakuriWorldMode ? buildKarakuriWorldModeResponse(result) : result.text;
         if (!ephemeral) {
-          await this.sessionManager.addMessages(
-            sessionId,
-            buildPersistedResponseMessages(result.response.messages, assistantResponse, isKarakuriWorldMode),
+          const persistedMessages = buildPersistedResponseMessages(
+            result.response.messages,
+            assistantResponse,
+            isKarakuriWorldMode,
           );
+          const updatedSession = await this.sessionManager.addMessages(sessionId, persistedMessages);
+          if (updatedSession != null && Array.isArray(updatedSession.messages)) {
+            const expectedPersistedCount = session.messages.length + persistedMessages.length;
+            if (updatedSession.messages.length !== expectedPersistedCount) {
+              // 並行ターン等で永続履歴が想定外に変化した場合はミラーを破棄して次ターンで再同期する
+              this.sessionKvCache.delete(sessionId);
+            } else {
+              // KW モードでも KV 履歴側は LLM が出力した生の tool-call 応答を書き換えずに保持することで、
+              // 次ターンのプリフィックスキャッシュが直前アシスタント出力まで丸ごとヒットする。
+              const kvResponseMessages = findLastAssistantMessageIndex(result.response.messages) === -1
+                ? persistedMessages
+                : result.response.messages;
+              const lastPersisted = updatedSession.messages[updatedSession.messages.length - 1];
+              const usedFullRefresh = generation.usedFullRefresh || isFullRefresh;
+              this.setKvCacheState(sessionId, {
+                summary: updatedSession.summary,
+                persistedCount: updatedSession.messages.length,
+                lastPersistedSignature: lastPersisted != null ? serializeForTokenCounting(lastPersisted) : null,
+                messages: [...generation.requestMessages, ...kvResponseMessages],
+                turnsSinceFullRefresh: usedFullRefresh ? 1 : (activeKvState?.turnsSinceFullRefresh ?? 0) + 1,
+                lastSections: retrySnapshot ?? deltaSnapshot,
+              });
+            }
+          }
         }
       }
       await skillContextScope?.commit();
     } catch (error) {
+      if (!ephemeral) {
+        this.sessionKvCache.delete(sessionId);
+      }
       await skillContextScope?.abort();
       throw error;
     }
@@ -831,6 +1089,42 @@ export class KarakuriAgent implements IAgent {
     return assistantResponse;
   }
 
+  private getSyncedKvCacheState(sessionId: string, session: SessionData): SessionKvCacheState | null {
+    const cached = this.sessionKvCache.get(sessionId);
+    if (cached == null) {
+      return null;
+    }
+    const priorPersistedCount = session.messages.length - 1;
+    if (cached.summary !== session.summary || cached.persistedCount !== priorPersistedCount) {
+      this.sessionKvCache.delete(sessionId);
+      return null;
+    }
+    if (priorPersistedCount > 0) {
+      const priorLast = session.messages[priorPersistedCount - 1];
+      const priorSignature = priorLast != null ? serializeForTokenCounting(priorLast) : null;
+      if (priorSignature !== cached.lastPersistedSignature) {
+        this.sessionKvCache.delete(sessionId);
+        return null;
+      }
+    }
+    // LRU 順を更新する
+    this.sessionKvCache.delete(sessionId);
+    this.sessionKvCache.set(sessionId, cached);
+    return cached;
+  }
+
+  private setKvCacheState(sessionId: string, state: SessionKvCacheState): void {
+    this.sessionKvCache.delete(sessionId);
+    this.sessionKvCache.set(sessionId, state);
+    while (this.sessionKvCache.size > MAX_SESSION_KV_CACHE_ENTRIES) {
+      const oldestKey = this.sessionKvCache.keys().next().value;
+      if (oldestKey == null) {
+        break;
+      }
+      this.sessionKvCache.delete(oldestKey);
+    }
+  }
+
   /**
    * DashScope 等が「同一 tool-call の連続」を検知して 400 を返した場合、永続セッションから重複した
    * tool-call/tool-result ペアを除去して 1 回だけリトライする。リトライはコード構造上ここでしか
@@ -839,11 +1133,23 @@ export class KarakuriAgent implements IAgent {
   private async generateTextWithRepetitiveToolCallRecovery(
     sessionId: string,
     ephemeral: boolean,
-    buildArgs: (messages: ModelMessage[]) => Parameters<typeof generateText>[0],
+    buildArgs: (requestMessages: ModelMessage[]) => Parameters<typeof generateText>[0],
     currentMessages: ModelMessage[],
-  ): Promise<{ result: Awaited<ReturnType<typeof generateText>>; messages: ModelMessage[] }> {
+    initialRequestMessages: ModelMessage[],
+    buildRetryRequestMessages: (prunedMessages: ModelMessage[]) => ModelMessage[],
+  ): Promise<{
+    result: Awaited<ReturnType<typeof generateText>>;
+    messages: ModelMessage[];
+    requestMessages: ModelMessage[];
+    usedFullRefresh: boolean;
+  }> {
     try {
-      return { result: await this.generateTextFn(buildArgs(currentMessages)), messages: currentMessages };
+      return {
+        result: await this.generateTextFn(buildArgs(initialRequestMessages)),
+        messages: currentMessages,
+        requestMessages: initialRequestMessages,
+        usedFullRefresh: false,
+      };
     } catch (error) {
       if (!isRepetitiveToolCallError(error)) throw error;
       logger.warn('Detected DashScope repetitive tool call API error', { sessionId, ephemeral, statusCode: error.statusCode });
@@ -855,11 +1161,18 @@ export class KarakuriAgent implements IAgent {
         logger.warn('No repetitive tool call duplicates found in persisted history; cannot recover this turn', { sessionId });
         throw error;
       }
+      this.sessionKvCache.delete(sessionId);
       logger.warn('Pruned repetitive tool call duplicates; retrying LLM call once', { sessionId, prunedCount, prunedToolCallIds });
+      const retryRequestMessages = buildRetryRequestMessages(pruned.messages);
       try {
-        const retryResult = await this.generateTextFn(buildArgs(pruned.messages));
+        const retryResult = await this.generateTextFn(buildArgs(retryRequestMessages));
         logger.info('Retry after repetitive tool call pruning succeeded', { sessionId });
-        return { result: retryResult, messages: pruned.messages };
+        return {
+          result: retryResult,
+          messages: pruned.messages,
+          requestMessages: retryRequestMessages,
+          usedFullRefresh: true,
+        };
       } catch (retryError) {
         logger.error('Retry after repetitive tool call pruning failed; giving up on this turn', retryError, { sessionId });
         throw retryError;
@@ -894,6 +1207,15 @@ export class KarakuriAgent implements IAgent {
       prompt,
       ...(thinkingDisabled ? { providerOptions: noThinkingProviderOptions(this.config.llmModelSelector.api) } : {}),
     });
+    const summarizeUsage = summarizeGenerateTextCacheUsage(result);
+    if (summarizeUsage != null) {
+      logger.info('LLM usage', {
+        sessionId,
+        mode: 'summarize',
+        steps: result.steps?.length ?? 1,
+        ...summarizeUsage,
+      });
+    }
 
     const summary = result.text.trim();
     return summary.length > 0 ? summary : session.summary ?? 'No durable summary available yet.';
@@ -1353,20 +1675,20 @@ function buildKarakuriWorldNotificationUserMessage(
     '</discord-message>',
     '',
     '<karakuri-world-notification>',
-    sanitizeTagContent(JSON.stringify(notification, null, 2)),
+    sanitizeTagContent(JSON.stringify(notification)),
     '</karakuri-world-notification>',
   ].join('\n');
 }
 
 /**
  * 状態系（行動選択用）通知のセッション用マーカー。世界状態・選択肢はセッション履歴に
- * 積まず、システムプロンプトの <karakuri-world-perception> から参照させる。
+ * 積まず、毎ターン非永続の `<turn-context>` 内 `<karakuri-world-perception>` から参照させる。
  * untrusted コンテンツを含まない決定論テキスト。
  */
 function buildKarakuriWorldBufferedNotificationUserMessage(): string {
   return [
     'Karakuri-world notification received (world state update).',
-    'The latest world state and choices are provided in the <karakuri-world-perception> section of the system prompt.',
+    'The latest world state and choices are provided in the <karakuri-world-perception> section.',
     'Choose exactly one command from its notification.choices and call karakuri_world_command.',
   ].join('\n');
 }
@@ -1379,7 +1701,7 @@ function buildKarakuriWorldPerceptionSection(payload: unknown): string | null {
 
   let serialized: string;
   try {
-    serialized = JSON.stringify(payload, null, 2) ?? 'null';
+    serialized = JSON.stringify(payload) ?? 'null';
   } catch {
     return null;
   }
@@ -1393,8 +1715,8 @@ function buildKarakuriWorldPerceptionSection(payload: unknown): string | null {
 }
 
 function formatUserMessage(userName: string, userMessage: string): string {
-  const normalizedName = userName.trim();
-  const normalizedMessage = userMessage.trim();
+  const normalizedName = sanitizeReservedPromptTags(userName.trim());
+  const normalizedMessage = sanitizeReservedPromptTags(userMessage.trim());
   return normalizedName.length > 0 ? `${normalizedName}: ${normalizedMessage}` : normalizedMessage;
 }
 
@@ -1458,10 +1780,55 @@ function hasKarakuriWorldNotLoggedIn(result: Awaited<ReturnType<typeof generateT
   return false;
 }
 
+function isInvalidToolCall(toolCall: unknown): boolean {
+  return typeof toolCall === 'object' && toolCall != null && (toolCall as { invalid?: unknown }).invalid === true;
+}
+
+interface InvalidKarakuriWorldToolCall {
+  command: string;
+  params: unknown;
+  comment?: string | undefined;
+  reason: string;
+}
+
+function extractInvalidKarakuriWorldToolCall(
+  result: Awaited<ReturnType<typeof generateText>>,
+): InvalidKarakuriWorldToolCall | null {
+  for (const step of result.steps) {
+    for (const toolCall of step.toolCalls) {
+      if (!isInvalidToolCall(toolCall)) {
+        continue;
+      }
+      const record = toolCall as { toolName?: unknown; input?: unknown; error?: unknown };
+      const inputObj = typeof record.input === 'object' && record.input != null
+        ? record.input as Record<string, unknown>
+        : null;
+      const command = typeof inputObj?.['command'] === 'string' && inputObj['command'].trim().length > 0
+        ? inputObj['command'].trim()
+        : (typeof record.toolName === 'string' && record.toolName.trim().length > 0 ? record.toolName.trim() : 'unknown');
+      const comment = typeof inputObj?.['comment'] === 'string' && inputObj['comment'].trim().length > 0
+        ? inputObj['comment'].trim()
+        : undefined;
+      const reason = record.error instanceof Error
+        ? record.error.message
+        : typeof record.error === 'string' && record.error.trim().length > 0
+          ? record.error.trim()
+          : 'Invalid tool call input';
+      return {
+        command,
+        params: inputObj?.['params'] ?? {},
+        ...(comment != null ? { comment } : {}),
+        reason,
+      };
+    }
+  }
+  return null;
+}
+
 function buildKarakuriWorldModeResponse(result: Awaited<ReturnType<typeof generateText>>): string {
   for (const step of result.steps) {
     for (const toolCall of step.toolCalls) {
-      if (!String(toolCall?.toolName).startsWith(KARAKURI_WORLD_TOOL_PREFIX)) {
+      if (isInvalidToolCall(toolCall) || !String(toolCall?.toolName).startsWith(KARAKURI_WORLD_TOOL_PREFIX)) {
         continue;
       }
 
@@ -1486,7 +1853,7 @@ function assertSingleKarakuriWorldAction(result: Awaited<ReturnType<typeof gener
 
   for (const step of result.steps) {
     for (const toolCall of step.toolCalls) {
-      if (String(toolCall?.toolName).startsWith(KARAKURI_WORLD_TOOL_PREFIX)) {
+      if (!isInvalidToolCall(toolCall) && String(toolCall?.toolName).startsWith(KARAKURI_WORLD_TOOL_PREFIX)) {
         kwToolNames.push(String(toolCall.toolName));
       }
     }
@@ -1653,4 +2020,147 @@ function serializeModelContent(content: ModelMessage['content']): string {
       }
     })
     .join('\n');
+}
+
+interface DeltaTurnContextInput {
+  currentDateTime: string;
+  shouldIncludeUserProfile: boolean;
+  userName: string | undefined;
+  userId: string | undefined;
+  userProfile: string | null | undefined;
+  userAliasOf: string | null | undefined;
+  autoLoadedSkillContexts: SkillContextEntry[];
+  optionsTurnContext: string | undefined;
+  innerStateSection: string | null;
+  drivesApplicable: boolean;
+  drivesSection: string | null;
+  prospectsApplicable: boolean;
+  prospectsSection: string | null;
+  phoneStatusApplicable: boolean;
+  phoneStatusSection: string | null;
+  episodicMemorySection: string | null;
+  kwPerceptionSection: string | null;
+  kwAllowedCommandsSection: string | null;
+  kwRecentAttemptsSection: string | null;
+  loopWarning: string | null;
+  failureWarning: string | null;
+}
+
+function resolveNullableClearableSection(
+  applicable: boolean,
+  current: string | null,
+  previous: string | null | undefined,
+  forceFull: boolean,
+  clearMarker: string,
+): string | null {
+  if (!applicable) {
+    return null;
+  }
+  if (current != null) {
+    return forceFull || previous == null || current !== previous ? current : null;
+  }
+  return previous != null ? clearMarker : null;
+}
+
+function buildDeltaTurnContext(
+  input: DeltaTurnContextInput,
+  previous: DeltaSectionSnapshot | null,
+  forceFull: boolean,
+): { turnContext: string; snapshot: DeltaSectionSnapshot } {
+  const userProfileKey = input.shouldIncludeUserProfile
+    ? (buildUserProfileSection(input.userName, input.userId, input.userProfile, input.userAliasOf) || null)
+    : null;
+  const includeCurrentDateTime = forceFull || previous == null || input.currentDateTime !== previous.currentDateTime;
+  const includeUserProfile = input.shouldIncludeUserProfile
+    && (forceFull || previous == null || userProfileKey !== previous.userProfileKey);
+
+  const effectiveInnerState = input.innerStateSection != null
+    && (forceFull || previous == null || input.innerStateSection !== previous.innerState)
+    ? input.innerStateSection
+    : null;
+  const effectiveDrives = resolveNullableClearableSection(
+    input.drivesApplicable,
+    input.drivesSection,
+    previous?.drives,
+    forceFull,
+    '<drives>(none)</drives>',
+  );
+  const hasExternalProspects = input.optionsTurnContext != null && /<prospects\b/i.test(input.optionsTurnContext);
+  const effectiveProspects = input.prospectsApplicable
+    ? resolveNullableClearableSection(
+        true,
+        input.prospectsSection,
+        previous?.prospects ?? (previous?.hadExternalProspects ? '(external)' : null),
+        forceFull,
+        '<prospects>(none)</prospects>',
+      )
+    : (!hasExternalProspects && previous?.hadExternalProspects === true ? '<prospects>(none)</prospects>' : null);
+  const effectivePhoneStatus = resolveNullableClearableSection(
+    input.phoneStatusApplicable,
+    input.phoneStatusSection,
+    previous?.phoneStatus,
+    forceFull,
+    '<phone-status>(none)</phone-status>',
+  );
+  const effectiveEpisodicMemory = input.episodicMemorySection != null
+    && (forceFull || previous == null || input.episodicMemorySection !== previous.episodicMemory)
+    ? input.episodicMemorySection
+    : null;
+  const effectiveKwPerception = input.kwPerceptionSection != null
+    && (forceFull || previous == null || input.kwPerceptionSection !== previous.kwPerception)
+    ? input.kwPerceptionSection
+    : null;
+  const effectiveRecentAttempts = input.kwRecentAttemptsSection != null
+    && (forceFull || previous == null || input.kwRecentAttemptsSection !== previous.recentAttempts)
+    ? input.kwRecentAttemptsSection
+    : null;
+
+  const turnContext = buildTurnContext({
+    ...(includeCurrentDateTime ? { currentDateTime: input.currentDateTime } : {}),
+    ...(includeUserProfile
+      ? {
+          userName: input.userName,
+          userId: input.userId,
+          userProfile: input.userProfile,
+          userAliasOf: input.userAliasOf,
+        }
+      : {}),
+    skillContexts: input.autoLoadedSkillContexts,
+    sections: [
+      input.optionsTurnContext,
+      effectiveInnerState,
+      effectiveDrives,
+      effectiveProspects,
+      effectivePhoneStatus,
+      effectiveEpisodicMemory,
+      effectiveKwPerception,
+      input.kwAllowedCommandsSection,
+      effectiveRecentAttempts,
+      input.loopWarning,
+      input.failureWarning,
+    ],
+  });
+
+  const snapshot: DeltaSectionSnapshot = {
+    currentDateTime: input.currentDateTime,
+    userProfileKey: input.shouldIncludeUserProfile
+      ? userProfileKey
+      : (forceFull ? null : (previous?.userProfileKey ?? null)),
+    innerState: input.innerStateSection,
+    drives: input.drivesApplicable
+      ? input.drivesSection
+      : (forceFull ? null : (previous?.drives ?? null)),
+    prospects: input.prospectsApplicable
+      ? input.prospectsSection
+      : (forceFull ? null : (previous?.prospects ?? null)),
+    hadExternalProspects: hasExternalProspects,
+    phoneStatus: input.phoneStatusApplicable
+      ? input.phoneStatusSection
+      : (forceFull ? null : (previous?.phoneStatus ?? null)),
+    episodicMemory: input.episodicMemorySection ?? (forceFull ? null : (previous?.episodicMemory ?? null)),
+    kwPerception: input.kwPerceptionSection ?? (forceFull ? null : (previous?.kwPerception ?? null)),
+    recentAttempts: input.kwRecentAttemptsSection,
+  };
+
+  return { turnContext, snapshot };
 }

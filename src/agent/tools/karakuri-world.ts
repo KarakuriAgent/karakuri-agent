@@ -1,8 +1,9 @@
-import { tool, type ToolSet } from 'ai';
+import { jsonSchema, tool, zodSchema, type ToolSet } from 'ai';
 import { z } from 'zod';
 
 import type { ApiCredentials } from '../../config.js';
 import { createLogger } from '../../utils/logger.js';
+import { sanitizeTagContent } from '../prompt.js';
 
 const logger = createLogger('KarakuriWorldApi');
 
@@ -180,29 +181,55 @@ function buildApiUrl(apiBaseUrl: string, path: string): string {
   return new URL(path.replace(/^\/+/, ''), ensureTrailingSlash(normalizeApiBaseUrl(apiBaseUrl))).toString();
 }
 
-function normalizeAllowedCommands(allowedCommands: readonly string[] | undefined): string[] {
+const STATIC_KW_COMMAND_DESCRIPTION =
+  'get_notification 済みの保存済み通知に対して、notification.choices[] から選んだ command を最大1回だけ実行する。notification_id はシステム側で固定されるため入力しない。params は JSON object にする。';
+const STATIC_KW_COMMAND_JSON_SCHEMA = zodSchema(karakuriWorldCommandInputSchema).jsonSchema;
+
+export function normalizeAllowedCommands(allowedCommands: readonly string[] | undefined): string[] {
   return [...new Set((allowedCommands ?? [])
     .map((command) => command.trim())
     .filter((command) => command.length > 0))];
 }
 
-function createCommandInputSchemaForChoices(allowedCommands: readonly string[]): z.ZodTypeAny {
-  const firstCommand = allowedCommands[0];
-  if (firstCommand == null) {
-    return karakuriWorldCommandInputSchema;
-  }
+/**
+ * 通知ごとの許可コマンド一覧を `<turn-context>` へ渡すための整形文字列を返す。
+ * ツール定義側（トークン 0）へ埋め込むと選択肢変化のたびに KV キャッシュが全滅するため、
+ * ツール定義は静的に保ち、許可コマンド一覧は毎ターンの動的コンテキスト側で提示する。
+ * 外部 API 由来のコマンド名がタグ脱出を起こさないよう無害化する。
+ */
+export function formatKarakuriWorldAllowedCommands(allowedCommands: readonly string[] | undefined): string {
+  const normalized = normalizeAllowedCommands(allowedCommands)
+    .map((command) => sanitizeTagContent(command).replace(/[<>]/g, '').replace(/[\r\n]+/g, ' ').trim())
+    .filter((command) => command.length > 0);
+  return normalized.length > 0
+    ? `Allowed command values for this notification: ${normalized.join(', ')}.`
+    : '';
+}
 
-  const commandEnumSchema = z
-    .enum([firstCommand, ...allowedCommands.slice(1)] as [string, ...string[]])
-    .describe('取得済み通知の notification.choices[] に含まれる command をそのまま指定する。');
-
-  return z
-    .object({
-      command: commandEnumSchema,
-      params: paramsSchema,
-      comment: commentSchema,
-    })
-    .strict();
+/**
+ * LLM へ送る JSON Schema（ワイヤー形式）は常に静的な `STATIC_KW_COMMAND_JSON_SCHEMA` に固定して
+ * 先頭 KV キャッシュを守りつつ、SDK の `validate` フックで `allowedCommands` 外のコマンドを
+ * `execute()` 前に厳格に拒否する。
+ */
+function createCommandInputSchemaForChoices(allowedCommands: readonly string[]) {
+  const allowedSet = allowedCommands.length > 0 ? new Set(allowedCommands) : null;
+  return jsonSchema<KarakuriWorldCommandInput>(STATIC_KW_COMMAND_JSON_SCHEMA, {
+    validate: (value) => {
+      const parsed = karakuriWorldCommandInputSchema.safeParse(value);
+      if (!parsed.success) {
+        return { success: false, error: parsed.error };
+      }
+      if (allowedSet != null && !allowedSet.has(parsed.data.command)) {
+        return {
+          success: false,
+          error: new Error(
+            `karakuri-world command is not allowed by this notification: ${parsed.data.command} (allowed: ${[...allowedSet].join(', ')})`,
+          ),
+        };
+      }
+      return { success: true, value: parsed.data };
+    },
+  });
 }
 
 function getErrorCode(error: unknown): string | undefined {
@@ -638,16 +665,11 @@ export function createKarakuriWorldTools({
   const guards: ExecuteCommandGuards = { expiresAt, currentNode, onCommandOutcome, now };
   const normalizedAllowedCommands = normalizeAllowedCommands(allowedCommands);
   const allowedCommandSet = normalizedAllowedCommands.length > 0 ? new Set(normalizedAllowedCommands) : null;
-  const allowedCommandDescription = normalizedAllowedCommands.length > 0
-    ? ` Allowed command values for this notification: ${normalizedAllowedCommands.join(', ')}.`
-    : '';
   const inputSchema = createCommandInputSchemaForChoices(normalizedAllowedCommands);
 
   return {
     karakuri_world_command: tool({
-      description:
-        'get_notification 済みの保存済み通知に対して、notification.choices[] から選んだ command を最大1回だけ実行する。notification_id はシステム側で固定されるため入力しない。params は JSON object にする。'
-        + allowedCommandDescription,
+      description: STATIC_KW_COMMAND_DESCRIPTION,
       inputSchema,
       execute: async (input) => executeKarakuriWorldCommand(notificationId, input, context, allowedCommandSet, guards),
     }),

@@ -25,6 +25,7 @@ import {
 import type { ProviderOptions } from '@ai-sdk/provider-utils';
 import { z } from 'zod';
 
+import { summarizeGenerateTextCacheUsage } from '../llm/usage.js';
 import { createLogger } from '../utils/logger.js';
 
 const logger = createLogger('StructuredOutput');
@@ -86,6 +87,8 @@ export interface StructuredLlmOptions {
   timeoutMs?: number | undefined;
   /** 一時的なネットワーク障害（ECONNRESET 等）の再試行間隔（ms）。要素数 = 追加試行回数 */
   transientRetryDelaysMs?: readonly number[] | undefined;
+  /** ログ用ラベル（例: 'appraisal', 'reflection.daily'） */
+  logLabel?: string | undefined;
 }
 
 /** attempt ごとに新しいタイムアウト signal を張る（リトライも各回フルの時間を使える） */
@@ -111,12 +114,20 @@ export async function callGenerateTextWithRetries(
   for (let attempt = 0; ; attempt += 1) {
     try {
       const abortSignal = buildAttemptAbortSignal(options);
-      return await generateTextFn({
+      const result = await generateTextFn({
         model: options.model,
         ...request,
         ...(options.providerOptions != null ? { providerOptions: options.providerOptions } : {}),
         ...(abortSignal != null ? { abortSignal } : {}),
       } as Parameters<typeof generateText>[0]);
+      const usageSummary = summarizeGenerateTextCacheUsage(result);
+      if (usageSummary != null) {
+        logger.info('Structured LLM usage', {
+          ...(options.logLabel != null ? { label: options.logLabel } : {}),
+          ...usageSummary,
+        });
+      }
+      return result;
     } catch (error) {
       if (attempt >= delays.length || !isTransientNetworkError(error)) {
         throw error;
@@ -282,9 +293,10 @@ export async function generateStructuredObject<Shape extends z.ZodRawShape>(
   const mode = options.outputMode ?? 'json_schema';
   const attempts = Math.max(1, options.maxSchemaAttempts ?? 2);
   const label = options.logLabel ?? options.name;
+  const labeledOptions: GenerateStructuredObjectOptions<Shape> = { ...options, logLabel: label };
   return mode === 'tool'
-    ? generateViaForcedTool(options, attempts, label)
-    : generateViaJsonSchema(options, attempts, label);
+    ? generateViaForcedTool(labeledOptions, attempts, label)
+    : generateViaJsonSchema(labeledOptions, attempts, label);
 }
 
 /** 配列フィールドの欠落を空配列で埋める（= 何も登録しない）。非配列は補完しない */
