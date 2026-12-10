@@ -86,6 +86,8 @@ export const LIFE_TUNING: LifeTuning = {
 // v4: belief_conflict（訂正・矛盾の検出）を追加し、true なら salience を
 //     medium へ床上げ（#112 — 訂正が low で埋もれ、訂正前の省察で確定した
 //     誤った belief が丸一日生き残った）
+// 注: KV キャッシュ最適化のためのユーザープロンプト節の並び替えのみの変更は
+//     判定の意味論・スキーマ・ガードレールを変えないため版を据え置く。
 export const APPRAISAL_PROMPT_VERSION = 'appraisal-v4';
 
 /** ペルソナ依存の解釈パターン上書き（env 由来）。設定値は判定の意味論を変えるため proc_version に痕跡を残す */

@@ -888,3 +888,37 @@ describe('buildAppraisalProcVersion interpretation overrides', () => {
     expect(withBoth).toMatch(/\+tool-v1\+interp\(s:[0-9a-f]{8},f:[0-9a-f]{8}\)/);
   });
 });
+
+describe('appraiseEvent prompt cache ordering', () => {
+  it('places stable context (openProspects -> currentState -> openDrafts) before volatile context (transcript -> event)', async () => {
+    let capturedPrompt = '';
+    const generateTextFn = vi.fn(async (args: { prompt?: string }) => {
+      capturedPrompt = args.prompt ?? '';
+      return { output: makeOutput() };
+    });
+
+    await appraiseEvent({
+      model: {} as LanguageModel,
+      event: makeEvent({ payload: { summary: 'カフェに着いた' } }),
+      currentStateDescription: '普段どおりの調子だ。',
+      context: {
+        openProspects: ['カフェで写真を撮る'],
+        openDrafts: [{ target: 'action', startedAt: '2026-07-05T00:00:00Z', beats: ['家を出た'] }],
+        recentTranscript: 'USER (Alice): いってらっしゃい',
+      },
+      generateTextFn: generateTextFn as unknown as typeof import('ai').generateText,
+    });
+
+    const prospectsIndex = capturedPrompt.indexOf('Open prospects');
+    const conditionIndex = capturedPrompt.indexOf("Agent's current condition:");
+    const draftsIndex = capturedPrompt.indexOf('Open episode drafts:');
+    const transcriptIndex = capturedPrompt.indexOf('Recent context');
+    const eventIndex = capturedPrompt.indexOf('Incoming event');
+
+    expect(prospectsIndex).toBeGreaterThanOrEqual(0);
+    expect(conditionIndex).toBeGreaterThan(prospectsIndex);
+    expect(draftsIndex).toBeGreaterThan(conditionIndex);
+    expect(transcriptIndex).toBeGreaterThan(draftsIndex);
+    expect(eventIndex).toBeGreaterThan(transcriptIndex);
+  });
+});

@@ -197,7 +197,13 @@ interface IAgent {
 - 既存 `summary` があれば結合して要約する
 - 要約プロンプト: 重要な事実・決定・ユーザーの好み・コンテキストを保持するよう指示
 
-## システムプロンプト構築 (`src/agent/prompt.ts`)
+## システムプロンプト構築と KV キャッシュ最適化 (`src/agent/prompt.ts`)
+
+Prefix KV キャッシュ（SGLang RadixAttention / vLLM APC / OpenAI Prompt Caching 等）のヒット率を最大化するため、静的 `tools`・静的→準静的 `system`・追記のみの `messages`（過去履歴）・最新 `user` メッセージ末尾の非永続 `<turn-context>` の構造を採用する（実際の `tools` 描画位置は利用モデルのチャットテンプレートに依存）。
+
+> **キャッシュヒット率ログ**: `LLM usage` / `Structured LLM usage` に `inputTokens` / `cachedInputTokens` / `cacheHitPercent`（多段ステップ時は `firstStep*` も併記）を出力する。バックエンドがキャッシュ統計を返さない場合は `cacheReported: false` として 0% と区別する。SGLang / vLLM 等ではサーバー側のキャッシュ報告オプション（例: `--enable-cache-report` / `--enable-prompt-tokens-details` 相当）を有効にして使用する。
+
+### `system` プロンプト（セッション内でほぼ不変）
 
 ```
 [AGENT.md またはデフォルト指示]
@@ -206,24 +212,7 @@ interface IAgent {
 
 [RULES.md がある場合]
 
-<user-profile>
-Display name: {保存済み表示名 or 現在の userName}
-User ID: {Discord user ID}
-Alias of User ID: {primary user ID}  # alias の場合のみ
-Profile:
-{life.db の beliefs(person_fact) から構築した人物知識}
-</user-profile>
-
-[auto-loaded skill contexts がある場合]
-<skill-context>
-### sns-<provider>
-{provider 別の動的コンテキスト + スキル指示}
-</skill-context>
-
-[session.summary がある場合]
-<summary>
-{summary の内容}
-</summary>
+[モード別静的指示（KW モード指示など）]
 
 [skills がある場合]
 Available skills:
@@ -233,15 +222,50 @@ Available skills:
 [ツール使用説明]
 - auto-loaded skill の `allowedTools` がある場合は、`loadSkill` 前提ではなく現在ターンで使えるツールとして `Available tools:` にも列挙する
 
+[auto-loaded skill の静的指示がある場合]
+<skill-context>
+### sns-<provider>
+{provider 別の静的スキル指示}
+</skill-context>
+
 [auto-loaded skill activity section がある場合]
 ## スキル活動
 ...
+
+[extraSystemPrompt（Heartbeat / Cron 等の静的タスク指示）がある場合]
+Additional runtime instructions:
+...
+
+[<self-image> がある場合（省察でのみ更新）]
+
+[session.summary がある場合（要約時のみ更新）]
+<summary>
+{summary の内容}
+</summary>
 ```
+
+### 非永続 `<turn-context>` とインメモリ append-only KV 履歴ミラー
+
+毎ターン変化するコンテキストは `system` に置かず（会話履歴全体のキャッシュを壊さないため）、ディスク上の `session.messages` にも永続化せず、LLM 送信時に末尾 `user` メッセージの後ろに `<turn-context>...</turn-context>` として結合する。
+
+- `Current date/time: YYYY-MM-DD HH:mm (timezone)`
+- `<user-profile>`（Display name / User ID / Alias / Profile）
+- `<skill-dynamic-context>`（SNS 新着通知・トレンド・直近行動ログ）
+- 呼び出し元由来の `turnContext`（PhoneService の `<current-activity>` / `<prospects>` / 到着時刻注記 / `<send-intent>`）
+- `<inner-state>` / `<drives>` / `<prospects>` / `<phone-status>` / `<episodic-memory>`
+- KW モード時: `<karakuri-world-perception>`（compact JSON）/ `Allowed command values for this notification: ...` / `<recent-attempts>` / ループ・失敗警告
+
+さらにハイブリッド SSM / Gated DeltaNet 系モデル（途中改変があると会話履歴全体の KV 状態が `system` 境界まで巻き戻る）でもマルチターンキャッシュを最大化するため、`KarakuriAgent` はディスク上の `session.messages` をクリーンに保ったまま、インメモリでセッション単位の **厳密 append-only KV 履歴ミラー**（LRU 最大 64 セッション）を保持する。
+
+- **厳密 append-only 送信**: 過去ターンの `<turn-context>` を次ターンで剥がさず、かつ KW モードのアシスタント応答も未改変の `result.response.messages` をそのままミラーに追記する（ディスク永続側だけ `buildPersistedResponseMessages` で整形する）。
+- **デルタ省略＋クリアマーカー＋定期リフレッシュ**: 同一エポック内では前回と変化のない `Current date/time` / `<user-profile>` / `<inner-state>` / `<drives>` / `<prospects>` / `<phone-status>` / `<episodic-memory>` / `<karakuri-world-perception>` / `<recent-attempts>` を省略し、`<drives>`・`<prospects>`（KW および PhoneService 経由を含む）・`<phone-status>` が非空から空へ遷移したときは 1 回だけ `<drives>(none)</drives>` 等のクリアマーカーを出力する。一方 `<send-intent>`・動的 SNS フィード・システム警告行などのターン限定コンテキストは出現したターンのみに適用する。8 ターンごとにフルスナップショットを再注入し、最新状態の認識劣化を防ぐ。
+- **同期と予算管理**: 要約（`applySummary`）・重複 tool-call 剪定（`pruneRepetitiveToolCalls`）・`kwNotLoggedIn`・ターン失敗（`catch` での即時破棄および次ターンの件数/末尾シグネチャ検証）・再起動時はミラーを破棄して永続履歴から再構築する。ディスク履歴単体では予算内だがミラー側の増分トークン込みで予算を超過する場合は、ディスク履歴を要約・切り詰めせずミラーのみをリセットしてフルリフレッシュへ戻す。
 
 `<user-profile>` / `<skill-dynamic-context>` / `<summary>` タグ（と life 系注入セクション）で untrusted data を明示し、
 instruction 部分と明確に分離することで prompt injection を防ぐ。
 `<skill-context>` 内のスキル指示はコード定義の trusted コンテンツ。外部 API から取得した動的データ（通知・トレンド等）は `<skill-dynamic-context>` タグで囲み、safety instructions で untrusted 宣言する。
 AGENT.md / RULES.md / skills は trusted ファイルとして扱い、`fs.watch()` で eager reload する。
+KW モードの `karakuri_world_command` はツール定義（`description` / ワイヤー JSON Schema）を完全静的に保ちつつ、SDK の `validate` フック＋`experimental_repairToolCall` で `allowedCommands` 制約を維持する。
 
 ## 応答後の記憶反映と shutdown
 

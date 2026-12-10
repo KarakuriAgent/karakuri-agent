@@ -582,15 +582,17 @@ export async function appraiseEvent(options: AppraiseEventOptions): Promise<Appr
     ? truncate(context.recentTranscript, MAX_CONTEXT_CHARS)
     : null;
 
+  // Prefix KV キャッシュ効率のため、変更頻度の低い情報（openProspects / 状態 / openDrafts）を先に、
+  // 毎イベント変化する直近トランスクリプトと受信イベント本体を後ろに並べる
   const prompt = [
-    `Agent's current condition: ${currentStateDescription}`,
-    transcript != null ? `Recent context (untrusted):\n${transcript}` : null,
-    context?.openDrafts != null && context.openDrafts.length > 0
-      ? `Open episode drafts:\n${context.openDrafts.map((draft) => `- [${draft.target}] since ${draft.startedAt}: ${draft.beats.join(' / ')}`).join('\n')}`
-      : 'Open episode drafts: (none)',
     context?.openProspects != null && context.openProspects.length > 0
       ? `Open prospects (do not restate as new candidates, untrusted):\n${context.openProspects.map((body) => `- ${body}`).join('\n')}`
       : null,
+    `Agent's current condition: ${currentStateDescription}`,
+    context?.openDrafts != null && context.openDrafts.length > 0
+      ? `Open episode drafts:\n${context.openDrafts.map((draft) => `- [${draft.target}] since ${draft.startedAt}: ${draft.beats.join(' / ')}`).join('\n')}`
+      : 'Open episode drafts: (none)',
+    transcript != null ? `Recent context (untrusted):\n${transcript}` : null,
     `Incoming event (channel: ${event.channel}, kind: ${event.kind}, untrusted):\n${eventJson}`,
   ].filter((section): section is string => section != null).join('\n\n');
 
@@ -652,17 +654,20 @@ async function appraiseViaJsonSchema(
   let validationFeedback: string | null = null;
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const result = await callGenerateTextWithRetries(options, {
-        system,
-        prompt: validationFeedback == null
-          ? prompt
-          : `${prompt}\n\nYour previous attempt failed schema validation:\n${validationFeedback}\nRespond again using EXACTLY the keys and enum values specified in the output format.`,
-        output: Output.object({
-          schema: appraisalOutputSchema,
-          name: 'appraisal',
-          description: 'Integrated appraisal: state deltas, sleep, salience, relation and prospect candidates.',
-        }),
-      });
+      const result = await callGenerateTextWithRetries(
+        { ...options, logLabel: 'appraisal' },
+        {
+          system,
+          prompt: validationFeedback == null
+            ? prompt
+            : `${prompt}\n\nYour previous attempt failed schema validation:\n${validationFeedback}\nRespond again using EXACTLY the keys and enum values specified in the output format.`,
+          output: Output.object({
+            schema: appraisalOutputSchema,
+            name: 'appraisal',
+            description: 'Integrated appraisal: state deltas, sleep, salience, relation and prospect candidates.',
+          }),
+        },
+      );
 
       return (result.output as AppraisalOutput | undefined) ?? null;
     } catch (error) {
@@ -759,7 +764,7 @@ async function appraiseCoreViaTool(options: AppraiseEventOptions, prompt: string
   const attempts = Math.max(1, options.maxSchemaAttempts ?? 2);
   let feedback: string | null = null;
   for (let attempt = 1; ; attempt += 1) {
-    const raw = await runForcedToolCall(options, {
+    const raw = await runForcedToolCall({ ...options, logLabel: 'appraisal.core' }, {
       toolName: CORE_TOOL_NAME,
       description: 'Report how this event changes the agent\'s internal state, sleep transition, and how memorable it is.',
       schema: appraisalCoreSchema,
@@ -797,7 +802,7 @@ async function appraiseObservationsViaTool(
   const attempts = Math.max(1, options.maxSchemaAttempts ?? 2);
   let feedback: string | null = null;
   for (let attempt = 1; ; attempt += 1) {
-    const raw = await runForcedToolCall(options, {
+    const raw = await runForcedToolCall({ ...options, logLabel: 'appraisal.observations' }, {
       toolName: OBSERVATIONS_TOOL_NAME,
       description: 'Report observed social relations, promises/intentions/goals, and episode segmentation decisions for this event.',
       schema: appraisalObservationsSchema,

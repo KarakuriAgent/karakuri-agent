@@ -71,7 +71,7 @@ export function buildBuiltinSnsSkillInstructions(provider: SnsProviderType = 'ma
     '- 「重要かどうか」ではなく「自分が何か感じたかどうか」を投稿の判断基準にする',
     `- 記憶に投稿ネタがある場合は、迷わず \`${postTool}\` を呼び出すこと。投稿を見送る判断は、本当にネタがない場合のみ`,
     '- 投稿本文は140文字以内で構成する。伝えたいことを短く凝縮して書く',
-    '- 直近の行動ログを参照し、同じ内容やトーンの繰り返しを避ける（行動の種類を変える必要はない）',
+    '- `<skill-dynamic-context>` の直近の行動ログを参照し、同じ内容やトーンの繰り返しを避ける（行動の種類を変える必要はない）',
     '- ハッシュタグは使わない',
   ].join('\n');
 }
@@ -85,7 +85,7 @@ export function buildCheckPhoneSnsActivityInstructions(provider: SnsProviderType
   const likeTool = getBuiltinSnsToolName(provider, 'like');
   return [
     '## スキル活動: スマホを見て返事をする（check_phone）',
-    `\`<skill-context>\` の新着通知を確認し、sns-${provider} の指示に従って対応する。`,
+    `\`<skill-dynamic-context>\` の新着通知を確認し、sns-${provider} の指示に従って対応する。`,
     '- この行動は「届いた反応に応える」ことが目的。新着通知（reply/mention/引用RT）にはリプライ・いいねで応える',
     `  - リプライ内容が思いつく → \`${postTool}\`（reply_to_id 指定）でリプライ`,
     `  - 難しければ最低限 \`${likeTool}\` でいいねする`,
@@ -105,7 +105,7 @@ export function buildBrowseSnsActivityInstructions(provider: SnsProviderType): s
   const likeTool = getBuiltinSnsToolName(provider, 'like');
   return [
     '## スキル活動: SNS を眺める（browse_sns）',
-    `メッセージ内のタイムラインと \`<skill-context>\` のトレンド・新着通知を眺める。sns-${provider} の指示に従う。`,
+    `メッセージ内のタイムラインと \`<skill-dynamic-context>\` のトレンド・新着通知を眺める。sns-${provider} の指示に従う。`,
     '- この行動は「眺める」ことが目的。何かをしなければならない義務はない',
     `- 心が動いた投稿があれば \`${likeTool}\` でいいねしたり、\`${postTool}\`（reply_to_id 指定）で一言リプライしてよい`,
     '- **新規投稿はしない**（reply_to_id なしの投稿は行わない）',
@@ -124,7 +124,7 @@ export function buildPostSnsActivityInstructions(provider: SnsProviderType): str
     `sns-${provider} の指示に従い、いま伝えたい近況を 1 件投稿する。`,
     '- 記憶（recallEpisodes で想起できる）・最近の体験・いまの気分から、投稿したいことを選ぶ',
     `- 投稿は \`${postTool}\` で 1 件だけ。140 文字以内`,
-    '- 直近の行動ログを参照し、同じ内容やトーンの繰り返しを避ける',
+    '- `<skill-dynamic-context>` の直近の行動ログを参照し、同じ内容やトーンの繰り返しを避ける',
     '- ハッシュタグは使わない',
     '- ツールが { status: "rate_limited", message } を返したら、それはプラットフォームの制限。今回は投稿を諦めてその旨を報告する',
     '- 本当に書きたいことがなければ無理に投稿せず `SNS_IDLE 投稿ネタなし` と返してよい',
