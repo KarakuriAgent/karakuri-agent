@@ -694,6 +694,79 @@ describe('appraiseEvent tool mode (forced tool calls)', () => {
     expect(output?.valence_delta).toBe('up');
     expect(generateTextFn).toHaveBeenCalledTimes(3);
   });
+
+  describe('chained_obs_first layout', () => {
+    type CapturedArgs = {
+      system?: string;
+      prompt?: string;
+      messages?: Array<{ role: string; content: unknown }>;
+      toolChoice?: { toolName?: string };
+      tools?: Record<string, unknown>;
+    };
+    const observationsInput = { relation_candidates: [{ subject: 'A', relation: 'friend', object: 'B' }], prospect_candidates: [], segmentation: [] };
+
+    it('calls observations first, then core as a continuation with identical system and tools', async () => {
+      const calls: CapturedArgs[] = [];
+      const generateTextFn = vi.fn(async (args: CapturedArgs) => {
+        calls.push(args);
+        const toolName = args.toolChoice?.toolName ?? '';
+        return makeToolResult(toolName, toolName === 'submit_state_appraisal' ? coreInput : observationsInput);
+      });
+
+      const output = await appraiseEvent({
+        ...baseOptions,
+        promptLayout: 'chained_obs_first',
+        generateTextFn: generateTextFn as unknown as typeof import('ai').generateText,
+      });
+
+      expect(output).toMatchObject({ valence_delta: 'up', salience: 'medium' });
+      expect(output?.relation_candidates).toEqual(observationsInput.relation_candidates);
+      expect(calls.map((call) => call.toolChoice?.toolName)).toEqual(['submit_observations', 'submit_state_appraisal']);
+      const [obs, core] = calls as [CapturedArgs, CapturedArgs];
+      // prefix を揃える: system と tools の並びが同一
+      expect(core.system).toBe(obs.system);
+      expect(Object.keys(core.tools ?? {})).toEqual(Object.keys(obs.tools ?? {}));
+      expect(Object.keys(obs.tools ?? {})).toEqual(['submit_state_appraisal', 'submit_observations']);
+      // 中核は周辺の会話（user → tool-call → tool-result）の続き + 新しい user 指示
+      expect(obs.prompt).toBeDefined();
+      const messages = core.messages ?? [];
+      expect(messages.map((message) => message.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+      expect(messages[0]?.content).toBe(obs.prompt);
+      expect(String(messages[3]?.content)).toContain('submit_state_appraisal');
+    });
+
+    it('keeps the core judgment as an independent call when observations fail', async () => {
+      const calls: CapturedArgs[] = [];
+      const generateTextFn = vi.fn(async (args: CapturedArgs) => {
+        calls.push(args);
+        const toolName = args.toolChoice?.toolName ?? '';
+        if (toolName === 'submit_observations') {
+          throw new Error('observations llm down');
+        }
+        return makeToolResult(toolName, coreInput);
+      });
+      const drops: string[] = [];
+
+      const output = await appraiseEvent({
+        ...baseOptions,
+        promptLayout: 'chained_obs_first',
+        generateTextFn: generateTextFn as unknown as typeof import('ai').generateText,
+        onDrop: (message) => drops.push(message),
+      });
+
+      expect(output).toMatchObject({ valence_delta: 'up', relation_candidates: [], segmentation: [] });
+      expect(drops[0]).toContain('observations call failed');
+      const core = calls.at(-1)!;
+      expect(core.toolChoice?.toolName).toBe('submit_state_appraisal');
+      expect(core.messages).toBeUndefined();
+      expect(Object.keys(core.tools ?? {})).toEqual(['submit_state_appraisal']);
+    });
+
+    it('records a distinct proc version', () => {
+      expect(buildAppraisalProcVersion('gpt-x', 'tool', undefined, 'chained_obs_first')).toContain('+tool-v1o');
+      expect(buildAppraisalProcVersion('gpt-x', 'tool')).toContain('+tool-v1/');
+    });
+  });
 });
 
 describe('AppraisalService', () => {

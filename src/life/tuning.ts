@@ -117,9 +117,11 @@ export function buildAppraisalProcVersion(
   model: string,
   outputMode: 'json_schema' | 'tool' = 'json_schema',
   interpretation?: InterpretationOverrides,
+  promptLayout: 'split' | 'chained_obs_first' = 'split',
 ): string {
+  // chained_obs_first はプロンプト構成が変わるため別バージョンとして記録する（split は従来値を維持）
   let promptVersion = outputMode === 'tool'
-    ? `${APPRAISAL_PROMPT_VERSION}+tool-v1`
+    ? `${APPRAISAL_PROMPT_VERSION}+tool-${promptLayout === 'split' ? 'v1' : 'v1o'}`
     : APPRAISAL_PROMPT_VERSION;
   const interpParts: string[] = [];
   if (interpretation?.sleepActionPattern != null) {

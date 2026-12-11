@@ -992,6 +992,109 @@ describe('KarakuriAgent', () => {
     expect(abortFn).toHaveBeenCalledTimes(1);
   });
 
+  describe('scheduled session summarization', () => {
+    // FAKE_NOW = 2026-03-27T06:30:00Z = 15:30 JST
+    const scheduledConfig: Config = {
+      ...baseConfig,
+      tokenBudget: 100_000,
+      sessionSummaryMode: 'inline',
+      sessionSummaryHour: 15,
+      sessionSummaryMinute: 20,
+      sessionSummaryWindowHours: 2,
+      sessionSummaryMinTokens: 0,
+    };
+
+    function sessionWith(overrides: Partial<SessionData> = {}): SessionData {
+      return {
+        schemaVersion: 1,
+        sessionId: 'session-1',
+        messages: [{ role: 'user', content: 'hello' }, assistantMessage('hi')],
+        summary: null,
+        createdAt: FAKE_NOW.toISOString(),
+        updatedAt: FAKE_NOW.toISOString(),
+        ...overrides,
+      };
+    }
+
+    function createAgent(config: Config, generateTextFn: typeof import('ai').generateText, sessionManager = new SessionManagerStub()) {
+      return new KarakuriAgent({ config, sessionManager, generateTextFn, modelFactory: () => ({}) as LanguageModel });
+    }
+
+    it('is due only inside the window starting at HOUR:MINUTE, once per window, and above the token floor', () => {
+      const agent = createAgent(scheduledConfig, vi.fn() as unknown as typeof import('ai').generateText);
+      const at = (iso: string) => new Date(iso);
+      // 15:30 JST: inside [15:20, 17:20)
+      expect(agent.isScheduledSummaryDue(sessionWith(), at('2026-03-27T06:30:00Z'))).toBe(true);
+      // 15:10 JST: before the start minute
+      expect(agent.isScheduledSummaryDue(sessionWith(), at('2026-03-27T06:10:00Z'))).toBe(false);
+      // 17:25 JST: after the window
+      expect(agent.isScheduledSummaryDue(sessionWith(), at('2026-03-27T08:25:00Z'))).toBe(false);
+      // already summarized inside this window
+      expect(agent.isScheduledSummaryDue(
+        sessionWith({ summarizedAt: '2026-03-27T06:25:00Z' }),
+        at('2026-03-27T06:30:00Z'),
+      )).toBe(false);
+      // summarized yesterday -> due again
+      expect(agent.isScheduledSummaryDue(
+        sessionWith({ summarizedAt: '2026-03-26T06:25:00Z' }),
+        at('2026-03-27T06:30:00Z'),
+      )).toBe(true);
+      // disabled when no hour is configured
+      const disabled = createAgent({ ...scheduledConfig, sessionSummaryHour: undefined }, vi.fn() as unknown as typeof import('ai').generateText);
+      expect(disabled.isScheduledSummaryDue(sessionWith(), at('2026-03-27T06:30:00Z'))).toBe(false);
+      // below the token floor
+      const floor = createAgent({ ...scheduledConfig, sessionSummaryMinTokens: 1_000_000 }, vi.fn() as unknown as typeof import('ai').generateText);
+      expect(floor.isScheduledSummaryDue(sessionWith(), at('2026-03-27T06:30:00Z'))).toBe(false);
+    });
+
+    it('summarizes out of turn as a continuation of the KV mirror with tool calls disabled', async () => {
+      const sessionManager = new SessionManagerStub();
+      const generateTextFn = vi
+        .fn()
+        .mockResolvedValueOnce(makeGenerateTextResult('reply', [assistantMessage('reply')]))
+        .mockResolvedValueOnce(makeGenerateTextResult('inline summary', [])) as unknown as typeof import('ai').generateText;
+      const agent = createAgent(scheduledConfig, generateTextFn, sessionManager);
+
+      await agent.handleMessage('session-1', 'hello', 'Alice');
+      // the turn itself must not trigger the scheduled summary
+      expect(sessionManager.appliedSummary).toBeNull();
+      expect(agent.getScheduledSummaryCandidates()).toEqual(['session-1']);
+
+      await expect(agent.runScheduledSummary('session-1', FAKE_NOW)).resolves.toBe(true);
+
+      expect(sessionManager.appliedSummary).toBe('inline summary');
+      const calls = vi.mocked(generateTextFn).mock.calls as unknown as Array<[Record<string, unknown>]>;
+      const turnArgs = calls[0]![0];
+      const summaryArgs = calls[1]![0];
+      expect(summaryArgs.system).toBe(turnArgs.system);
+      expect(summaryArgs.toolChoice).toBe('none');
+      const summaryMessages = summaryArgs.messages as ModelMessage[];
+      const turnMessages = turnArgs.messages as ModelMessage[];
+      expect(summaryMessages.slice(0, turnMessages.length)).toEqual(turnMessages);
+      expect(summaryMessages[turnMessages.length]).toEqual(assistantMessage('reply'));
+      expect(summaryMessages.at(-1)?.role).toBe('user');
+      // the mirror is dropped after summarizing
+      expect(agent.getScheduledSummaryCandidates()).toEqual([]);
+    });
+
+    it('falls back to transcript summarization when there is no matching KV mirror, and skips when not due', async () => {
+      const sessionManager = new SessionManagerStub();
+      sessionManager.session = sessionWith();
+      const generateTextFn = vi
+        .fn()
+        .mockResolvedValueOnce(makeGenerateTextResult('transcript summary', [])) as unknown as typeof import('ai').generateText;
+      const agent = createAgent(scheduledConfig, generateTextFn, sessionManager);
+
+      await expect(agent.runScheduledSummary('session-1', new Date('2026-03-27T03:00:00Z'))).resolves.toBe(false);
+      expect(generateTextFn).not.toHaveBeenCalled();
+
+      await expect(agent.runScheduledSummary('session-1', FAKE_NOW)).resolves.toBe(true);
+      expect(sessionManager.appliedSummary).toBe('transcript summary');
+      const args = (vi.mocked(generateTextFn).mock.calls as unknown as Array<[Record<string, unknown>]>)[0]![0];
+      expect(args.toolChoice).toBeUndefined();
+    });
+  });
+
   describe('repetitive tool call recovery', () => {
     it('prunes duplicate tool calls from the session and retries once after a repetitive tool call error', async () => {
       const sessionManager = new SessionManagerStub();

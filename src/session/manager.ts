@@ -106,6 +106,7 @@ export class FileSessionManager implements ISessionManager {
         ...session,
         summary,
         messages: retainedMessages,
+        summarizedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
 
