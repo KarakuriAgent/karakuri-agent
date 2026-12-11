@@ -5,6 +5,8 @@ export interface SessionData {
   sessionId: string;
   messages: ModelMessage[];
   summary: string | null;
+  /** 最後に要約を適用した時刻（ISO）。定時要約の重複防止に使う。旧ファイルには無い */
+  summarizedAt?: string | undefined;
   createdAt: string;
   updatedAt: string;
 }

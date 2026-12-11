@@ -38,9 +38,9 @@ import type { ISnsActivityStore, SnsProviderType } from '../sns/types.js';
 import type { SkillContextRegistry } from '../skill/context-provider.js';
 import type { ISkillStore, SkillDefinition, SkillFilterOptions } from '../skill/types.js';
 import type { IUserStore, UserAlias, UserRecord } from '../user/types.js';
-import { formatDateTimeInTimezone } from '../utils/date.js';
+import { formatDateTimeInTimezone, getMinuteOfDayInTimezone } from '../utils/date.js';
 import { createLogger } from '../utils/logger.js';
-import { estimateMessageTokens, serializeForTokenCounting } from '../utils/token-counter.js';
+import { estimateMessageTokens, estimateTokenCount, serializeForTokenCounting } from '../utils/token-counter.js';
 import {
   buildKarakuriWorldModeInstructions,
   KARAKURI_WORLD_COMMAND_TOOL_NAME,
@@ -106,7 +106,27 @@ interface SessionKvCacheState {
   messages: ModelMessage[];
   turnsSinceFullRefresh: number;
   lastSections: DeltaSectionSnapshot | null;
+  /**
+   * 直前ターンで実際に送った system / tools。inline 要約はこれと `messages` をそのまま
+   * プレフィックスに使い、末尾に要約指示だけを足すことで KV キャッシュを再利用する。
+   */
+  lastRequest?: KvLastRequest | undefined;
 }
+
+interface KvLastRequest {
+  system: string;
+  tools: ToolSet;
+  disableThinking: boolean;
+}
+
+const INLINE_SUMMARY_INSTRUCTION = [
+  '[session-summary-request]',
+  'This is not a new event. Do not call any tool.',
+  'Write an updated summary of this session so far for your future turns, in the same language you have been using.',
+  'Merge the existing <summary> in the system prompt (if any) with everything that happened in the conversation above, including what you perceived in <turn-context> sections.',
+  'Keep it concise but preserve durable facts, decisions, open questions, preferences, promised follow-up actions, current location / status, and what you were about to do next.',
+  'Output only the summary text.',
+].join('\n');
 
 export interface AgentLifecycleCallbacks {
   onThinking(): void;
@@ -628,7 +648,10 @@ export class KarakuriAgent implements IAgent {
 
       if (!ephemeral) {
         const diskNeedsSummary = this.sessionManager.needsSummarization(session, additionalTokens);
-        if (!diskNeedsSummary && extraKvHistoryTokens > 0 && this.sessionManager.needsSummarization(session, additionalTokens + extraKvHistoryTokens)) {
+        const kvOverflow = !diskNeedsSummary
+          && extraKvHistoryTokens > 0
+          && this.sessionManager.needsSummarization(session, additionalTokens + extraKvHistoryTokens);
+        if (kvOverflow && this.config.kvOverflowPolicy !== 'summarize') {
           // ディスク履歴単体では予算内だが KV ミラーの蓄積分（過去の <turn-context> 等）だけで
           // 予算を超過する場合は、ディスク履歴を要約・切り詰めせずミラーのみを破棄して再エンコードに戻す。
           logger.info('Resetting in-memory KV cache mirror to stay within token budget', {
@@ -637,9 +660,11 @@ export class KarakuriAgent implements IAgent {
             extraKvHistoryTokens,
           });
           this.sessionKvCache.delete(sessionId);
-        } else if (diskNeedsSummary) {
-          logger.info('Session needs summarization', { sessionId });
-          const summary = await this.summarizeSession(sessionId);
+        } else if (diskNeedsSummary || kvOverflow) {
+          logger.info('Session needs summarization', { sessionId, kvOverflow });
+          const summary = this.config.sessionSummaryMode === 'inline' && preSummaryKvState?.lastRequest != null
+            ? await this.summarizeSessionInline(sessionId, preSummaryKvState, preSummaryKvState.lastRequest)
+            : await this.summarizeSession(sessionId);
           logger.info('Session summarized', { sessionId, summaryLength: summary.length });
           session = await this.sessionManager.applySummary(
             sessionId,
@@ -971,6 +996,7 @@ export class KarakuriAgent implements IAgent {
                 messages: [...generation.requestMessages, ...kvResponseMessages],
                 turnsSinceFullRefresh: usedFullRefresh ? 1 : (activeKvState?.turnsSinceFullRefresh ?? 0) + 1,
                 lastSections: retrySnapshot ?? deltaSnapshot,
+                lastRequest: { system: systemPrompt, tools, disableThinking },
               });
             }
           }
@@ -1089,6 +1115,75 @@ export class KarakuriAgent implements IAgent {
     return assistantResponse;
   }
 
+  /** 定時要約の対象候補（in-memory の KV ミラーを持つセッション = 最近ターンがあったセッション） */
+  getScheduledSummaryCandidates(): string[] {
+    return [...this.sessionKvCache.keys()];
+  }
+
+  /**
+   * 定時要約をターン外で 1 セッションぶん実行する。呼び出し側がそのセッションの排他（スレッド mutex）を
+   * 取った状態で呼ぶこと。要約した場合 true。KV ミラーが最新なら inline 要約でキャッシュを再利用する
+   */
+  async runScheduledSummary(sessionId: string, now: Date = new Date()): Promise<boolean> {
+    const session = await this.sessionManager.loadSession(sessionId);
+    if (!this.isScheduledSummaryDue(session, now)) {
+      return false;
+    }
+    const kvState = this.getIdleKvCacheState(sessionId, session);
+    logger.info('Running scheduled session summarization', { sessionId, inline: kvState?.lastRequest != null });
+    const summary = this.config.sessionSummaryMode === 'inline' && kvState?.lastRequest != null
+      ? await this.summarizeSessionInline(sessionId, kvState, kvState.lastRequest)
+      : await this.summarizeSession(sessionId);
+    await this.sessionManager.applySummary(sessionId, summary, this.keepRecentTurns);
+    this.sessionKvCache.delete(sessionId);
+    logger.info('Scheduled session summarization complete', { sessionId, summaryLength: summary.length });
+    return true;
+  }
+
+  /**
+   * 定時要約の判定。開始時刻（SESSION_SUMMARY_HOUR:MINUTE）からの時間幅内で、前回要約から時間幅以上
+   * 経っており、履歴が最小トークン数以上なら true
+   */
+  isScheduledSummaryDue(session: SessionData, now: Date = new Date()): boolean {
+    const startHour = this.config.sessionSummaryHour;
+    if (startHour == null) {
+      return false;
+    }
+    const startMinuteOfDay = startHour * 60 + (this.config.sessionSummaryMinute ?? 0);
+    const windowHours = this.config.sessionSummaryWindowHours ?? 2;
+    const minuteOfDay = getMinuteOfDayInTimezone(now, this.config.timezone);
+    const minutesIntoWindow = (minuteOfDay - startMinuteOfDay + 1440) % 1440;
+    if (minutesIntoWindow >= windowHours * 60) {
+      return false;
+    }
+    if (session.summarizedAt != null) {
+      const elapsedMs = now.getTime() - new Date(session.summarizedAt).getTime();
+      if (Number.isFinite(elapsedMs) && elapsedMs < windowHours * 60 * 60 * 1000) {
+        return false;
+      }
+    }
+    const historyTokens = estimateTokenCount(session.summary ?? '') + estimateMessageTokens(session.messages);
+    return historyTokens >= (this.config.sessionSummaryMinTokens ?? 8000);
+  }
+
+  /** ターン外（最後の応答まで永続化済み）で KV ミラーが永続履歴と一致していれば返す */
+  private getIdleKvCacheState(sessionId: string, session: SessionData): SessionKvCacheState | null {
+    const cached = this.sessionKvCache.get(sessionId);
+    if (cached == null) {
+      return null;
+    }
+    const last = session.messages[session.messages.length - 1];
+    const lastSignature = last != null ? serializeForTokenCounting(last) : null;
+    if (
+      cached.summary !== session.summary
+      || cached.persistedCount !== session.messages.length
+      || cached.lastPersistedSignature !== lastSignature
+    ) {
+      return null;
+    }
+    return cached;
+  }
+
   private getSyncedKvCacheState(sessionId: string, session: SessionData): SessionKvCacheState | null {
     const cached = this.sessionKvCache.get(sessionId);
     if (cached == null) {
@@ -1183,6 +1278,53 @@ export class KarakuriAgent implements IAgent {
   /** M8: 世界内行為統合の接続（PhoneService は agent を参照するため生成後に注入する） */
   setPhoneIntegration(integration: PhoneIntegration): void {
     this.phoneIntegration = integration;
+  }
+
+  /**
+   * 直前ターンと同一の system / tools / KV 履歴ミラーをプレフィックスにして要約する。
+   * 旧方式（書き起こしを別プロンプトで要約）と違い、直前ターンでキャッシュ済みの KV をほぼ丸ごと再利用でき、
+   * かつ <turn-context> で見ていた知覚情報も要約に反映できる。tools は execute を外したスキーマ専用にして
+   * 誤ってツールが呼ばれても実行されないようにする。
+   */
+  private async summarizeSessionInline(
+    sessionId: string,
+    kvState: SessionKvCacheState,
+    lastRequest: KvLastRequest,
+  ): Promise<string> {
+    const schemaOnlyTools = Object.fromEntries(
+      Object.entries(lastRequest.tools).map(([name, definition]) => {
+        const { execute: _omitExecute, ...schemaOnly } = definition as typeof definition & { execute?: unknown };
+        return [name, schemaOnly];
+      }),
+    ) as ToolSet;
+    const result = await this.generateTextFn({
+      model: (lastRequest.disableThinking ? this.noThinkingModelFactory : this.modelFactory)(this.config.llmModelSelector),
+      system: lastRequest.system,
+      messages: [...kvState.messages, { role: 'user', content: INLINE_SUMMARY_INSTRUCTION }],
+      tools: schemaOnlyTools,
+      // ツール定義は直前の KW コールと同一に描画させる（execute なしのスキーマ専用ツール）。
+      // 'none' でツール呼び出しを禁止する。ツール定義を残したまま 'none' を扱うサーバー
+      // （omlx 2026-12 以降）ではプレフィックスがそのまま当たる。定義ごと外すサーバー（旧 omlx /
+      // 一部の vLLM）ではこの 1 コールがキャッシュミスになるが、要約の正しさは保たれる
+      toolChoice: 'none',
+      stopWhen: stepCountIs(1),
+      ...(lastRequest.disableThinking ? { providerOptions: noThinkingProviderOptions(this.config.llmModelSelector.api) } : {}),
+    });
+    const usage = summarizeGenerateTextCacheUsage(result);
+    if (usage != null) {
+      logger.info('LLM usage', {
+        sessionId,
+        mode: 'summarize_inline',
+        steps: result.steps?.length ?? 1,
+        ...usage,
+      });
+    }
+    const summary = result.text.trim();
+    if (summary.length > 0) {
+      return summary;
+    }
+    logger.warn('Inline summarization returned no text (tool call or empty); falling back to transcript summarization', { sessionId });
+    return this.summarizeSession(sessionId);
   }
 
   async summarizeSession(sessionId: string): Promise<string> {

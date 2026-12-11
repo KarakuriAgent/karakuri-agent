@@ -84,6 +84,24 @@ export function getHourInTimezone(date: Date, timezone: string): number {
 }
 
 /**
+ * Get the local minute of the day (0-1439) of a Date in the given IANA timezone.
+ */
+export function getMinuteOfDayInTimezone(date: Date, timezone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+  const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) {
+    throw new Error(`Could not get minute of day in timezone ${timezone}`);
+  }
+  return hour * 60 + minute;
+}
+
+/**
  * Shift a YYYY-MM-DD date string by the given number of calendar days.
  * Pure calendar arithmetic — timezone-independent.
  */

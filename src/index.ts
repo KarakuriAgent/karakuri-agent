@@ -49,6 +49,7 @@ import { FileSkillStore } from './skill/store.js';
 import { performGracefulShutdown } from './shutdown.js';
 import { SqliteUserStore } from './user/store.js';
 import { KeyedMutex } from './utils/mutex.js';
+import { ScheduledSummaryRunner } from './agent/scheduled-summary-runner.js';
 import { createLogger } from './utils/logger.js';
 import { reportSafely } from './utils/report.js';
 
@@ -138,7 +139,7 @@ async function main(): Promise<void> {
     procVersion: buildAppraisalProcVersion(appraisalSelectorForProc.selector, config.appraisalOutputMode, {
       sleepActionPattern: config.kwSleepActionPattern,
       foodContextPattern: config.appraisalFoodContextPattern,
-    }),
+    }, config.appraisalPromptLayout),
     ...(embeddingIndex != null
       ? {
           onEpisodeFinalized: (episodeId: number, body: string) => {
@@ -277,10 +278,11 @@ async function main(): Promise<void> {
           procVersion: buildAppraisalProcVersion(appraisalSelector.selector, config.appraisalOutputMode, {
             sleepActionPattern: config.kwSleepActionPattern,
             foodContextPattern: config.appraisalFoodContextPattern,
-          }),
+          }, config.appraisalPromptLayout),
           timezone: config.timezone,
           providerOptions: noThinkingProviderOptions(appraisalSelector.api),
           outputMode: config.appraisalOutputMode,
+          promptLayout: config.appraisalPromptLayout,
           segmentation: segmentationEngine,
           prospectStore,
           relationStore,
@@ -420,7 +422,15 @@ async function main(): Promise<void> {
   });
   const bot = createBot(config, agent, { messageSink, threadMutex: chatThreadMutex, ...(unreadDiversion != null ? { unreadDiversion } : {}) });
 
+  const scheduledSummaryRunner = config.sessionSummaryHour != null
+    ? new ScheduledSummaryRunner({
+        agent,
+        runExclusive: (sessionId, task) => chatThreadMutex.runExclusive(sessionId, task),
+      })
+    : null;
+
   reflectionRunner?.start();
+  scheduledSummaryRunner?.start();
   await bot.initialize();
   logger.debug('Bot initialized');
 
@@ -449,6 +459,7 @@ async function main(): Promise<void> {
         closeScheduler: () => Promise.all([
           scheduler.close(),
           reflectionRunner?.close() ?? Promise.resolve(),
+          scheduledSummaryRunner?.close() ?? Promise.resolve(),
         ]).then(() => undefined),
         shutdownBot: () => bot.shutdown(),
         // recorder を先に flush する: Discord 事後 appraisal は record の解決後に

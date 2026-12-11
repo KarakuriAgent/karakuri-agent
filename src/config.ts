@@ -47,6 +47,12 @@ const configSchema = z.object({
   timezone: z.string().trim().default('Asia/Tokyo'),
   maxSteps: z.coerce.number().int().positive().default(10),
   tokenBudget: z.coerce.number().int().positive().default(80_000),
+  sessionSummaryMode: z.enum(['transcript', 'inline']).optional(),
+  kvOverflowPolicy: z.enum(['reset', 'summarize']).optional(),
+  sessionSummaryHour: z.coerce.number().int().min(0).max(23).optional(),
+  sessionSummaryMinute: z.coerce.number().int().min(0).max(59).optional(),
+  sessionSummaryWindowHours: z.coerce.number().int().min(1).max(12).optional(),
+  sessionSummaryMinTokens: z.coerce.number().int().nonnegative().optional(),
   port: z.coerce.number().int().min(1).max(65_535).default(3_000),
   heartbeatIntervalMinutes: z.coerce.number().positive().default(120),
   kwCommandCheckPhone: z.string().trim().min(1).optional(),
@@ -55,6 +61,7 @@ const configSchema = z.object({
   kwCommandSendMessage: z.string().trim().min(1).optional(),
   appraisalTimeoutMs: z.coerce.number().int().positive().optional(),
   appraisalOutputMode: z.enum(['json_schema', 'tool']).optional(),
+  appraisalPromptLayout: z.enum(['split', 'chained_obs_first']).optional(),
   kwSleepActionPattern: z.string().trim().min(1).optional(),
   appraisalFoodContextPattern: z.string().trim().min(1).optional(),
   reflectionTimeoutMs: z.coerce.number().int().positive().optional(),
@@ -183,6 +190,28 @@ export interface Config {
   timezone: string;
   maxSteps: number;
   tokenBudget: number;
+  /**
+   * セッション要約の方式。transcript: 履歴を書き起こした別プロンプトで要約（旧方式・プレフィックスキャッシュ不可）。
+   * inline: 直前ターンと同一の system / tools / KV 履歴ミラーの末尾に要約指示を足して要約（プレフィックスキャッシュが効く）。
+   */
+  sessionSummaryMode?: 'transcript' | 'inline' | undefined;
+  /**
+   * KV 履歴ミラーの蓄積分（過去の turn-context 等）込みで予算を超えたときの扱い。
+   * reset: ミラーだけ破棄して再エンコード（旧方式）。summarize: そのまま要約に進む（読み直しを 1 回に集約）。
+   */
+  kvOverflowPolicy?: 'reset' | 'summarize' | undefined;
+  /**
+   * 定時要約の開始時刻（TIMEZONE の時、0-23）。未設定なら定時要約しない（予算超過時のみ要約）。
+   * 日中は大きい TOKEN_BUDGET で要約を避けてキャッシュを保ち、利用の少ない時間帯にまとめて要約する。
+   * ターンの到着を待たずタイマーで実行する（就寝中で通知が来なくても定刻に要約される）
+   */
+  sessionSummaryHour?: number | undefined;
+  /** 定時要約の開始分（0-59、既定 0）。同じ LLM サーバーを共有する bot 同士で開始をずらすのに使う */
+  sessionSummaryMinute?: number | undefined;
+  /** 定時要約を試みる時間幅（時間）。開始時刻からこの幅の間に 1 回だけ要約する（既定 2） */
+  sessionSummaryWindowHours?: number | undefined;
+  /** 定時要約を行う最小の履歴トークン数（小さいセッションは要約しない。既定 8000） */
+  sessionSummaryMinTokens?: number | undefined;
   port: number;
   heartbeatIntervalMinutes?: number | undefined;
   /** M8: KW カスタムコマンド統合（設定されたコマンドだけ有効。checkPhone 設定でチャット未読キュー化が有効になる） */
@@ -217,6 +246,11 @@ export interface Config {
    * 分割スキーマ（json_schema を黙って無視するバックエンド — Featherless 等 — 向け）
    */
   appraisalOutputMode: 'json_schema' | 'tool';
+  /**
+   * tool モードのプロンプト配置。split = 中核・周辺で別 system の独立 2 コール（現行）、
+   * chained_obs_first = 周辺を先に呼び、中核をその会話の続きとして呼ぶ（2 コール目が prefix KV キャッシュに当たる）
+   */
+  appraisalPromptLayout?: 'split' | 'chained_obs_first';
   /**
    * ペルソナ依存の解釈パターン（正規表現ソース、i フラグで評価）。
    * kwSleepActionPattern = 「どの行動 ID が眠りに入る行為か」（既定 sleep|nap|就寝|寝る。ロボットなら充電など）。
@@ -325,6 +359,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     timezone: env.TIMEZONE,
     maxSteps: env.MAX_STEPS ?? env.AGENT_MAX_STEPS,
     tokenBudget: env.TOKEN_BUDGET ?? env.AGENT_TOKEN_BUDGET,
+    sessionSummaryMode: normalizeOptionalString(env.SESSION_SUMMARY_MODE),
+    kvOverflowPolicy: normalizeOptionalString(env.KV_OVERFLOW_POLICY),
+    sessionSummaryHour: normalizeOptionalString(env.SESSION_SUMMARY_HOUR),
+    sessionSummaryMinute: normalizeOptionalString(env.SESSION_SUMMARY_MINUTE),
+    sessionSummaryWindowHours: normalizeOptionalString(env.SESSION_SUMMARY_WINDOW_HOURS),
+    sessionSummaryMinTokens: normalizeOptionalString(env.SESSION_SUMMARY_MIN_TOKENS),
     port: env.PORT,
     heartbeatIntervalMinutes: env.HEARTBEAT_INTERVAL_MINUTES,
     kwCommandCheckPhone: normalizeOptionalString(env.KW_COMMAND_CHECK_PHONE),
@@ -333,6 +373,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     kwCommandSendMessage: normalizeOptionalString(env.KW_COMMAND_SEND_MESSAGE),
     appraisalTimeoutMs: env.APPRAISAL_TIMEOUT_MS,
     appraisalOutputMode: normalizeOptionalString(env.LLM_APPRAISAL_OUTPUT_MODE),
+    appraisalPromptLayout: normalizeOptionalString(env.LLM_APPRAISAL_PROMPT_LAYOUT),
     kwSleepActionPattern: normalizeOptionalString(env.KW_SLEEP_ACTION_PATTERN),
     appraisalFoodContextPattern: normalizeOptionalString(env.APPRAISAL_FOOD_CONTEXT_PATTERN),
     reflectionTimeoutMs: env.REFLECTION_TIMEOUT_MS,
@@ -554,8 +595,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         true,
       ),
       appraisalEnabled: parseBooleanEnv(parsed.appraisalEnabled, 'APPRAISAL_ENABLED', true),
+      sessionSummaryMode: parsed.sessionSummaryMode ?? 'transcript',
+      kvOverflowPolicy: parsed.kvOverflowPolicy ?? 'reset',
+      ...(parsed.sessionSummaryHour != null ? { sessionSummaryHour: parsed.sessionSummaryHour } : {}),
+      sessionSummaryMinute: parsed.sessionSummaryMinute ?? 0,
+      sessionSummaryWindowHours: parsed.sessionSummaryWindowHours ?? 2,
+      sessionSummaryMinTokens: parsed.sessionSummaryMinTokens ?? 8000,
       ...(parsed.appraisalTimeoutMs != null ? { appraisalTimeoutMs: parsed.appraisalTimeoutMs } : {}),
       appraisalOutputMode: parsed.appraisalOutputMode ?? 'json_schema',
+      appraisalPromptLayout: parsed.appraisalPromptLayout ?? 'split',
       ...(parsed.kwSleepActionPattern != null
         ? { kwSleepActionPattern: assertValidPattern(parsed.kwSleepActionPattern, 'KW_SLEEP_ACTION_PATTERN') }
         : {}),

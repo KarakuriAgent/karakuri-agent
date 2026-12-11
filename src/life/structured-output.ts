@@ -21,6 +21,7 @@ import {
   tool,
   zodSchema,
   type LanguageModel,
+  type ModelMessage,
 } from 'ai';
 import type { ProviderOptions } from '@ai-sdk/provider-utils';
 import { z } from 'zod';
@@ -152,25 +153,72 @@ export function passthroughToolSchema(schema: z.ZodTypeAny) {
   });
 }
 
+export interface ForcedToolCallRequest {
+    toolName: string;
+    description: string;
+    schema: z.ZodTypeAny;
+    system: string;
+    prompt: string;
+    /**
+     * 指定時は prompt の代わりにこの会話を送る（末尾に prompt を user として足す）。
+     * 直前のコールの続きとして送り、prefix KV キャッシュをそのまま延長するために使う
+     */
+    priorMessages?: ModelMessage[] | undefined;
+    /**
+     * 強制しないが定義だけ載せる tool（prefix KV キャッシュ共有用）。order で強制 tool の
+     * 前後どちらに並べるかを指定し、複数コール間で tools 定義の並びを一致させる
+     */
+    extraTools?: ReadonlyArray<{ toolName: string; description: string; schema: z.ZodTypeAny; order: 'before' | 'after' }>;
+}
+
 /** 強制 tool call を 1 回実行し、モデルが渡した生の input を返す。tool 未呼び出しは null */
 export async function runForcedToolCall(
   options: StructuredLlmOptions,
-  request: { toolName: string; description: string; schema: z.ZodTypeAny; system: string; prompt: string },
+  request: ForcedToolCallRequest,
 ): Promise<unknown | null> {
+  return (await runForcedToolCallDetailed(options, request)).input;
+}
+
+/**
+ * runForcedToolCall の詳細版。input に加え、このコールを会話として続けるためのメッセージ列
+ * （user → assistant の tool-call → tool-result）を返す。tool 未呼び出し時の conversation は null
+ */
+export async function runForcedToolCallDetailed(
+  options: StructuredLlmOptions,
+  request: ForcedToolCallRequest,
+): Promise<{ input: unknown | null; conversation: ModelMessage[] | null }> {
+  const toToolEntry = (entry: { toolName: string; description: string; schema: z.ZodTypeAny }) => [
+    entry.toolName,
+    tool({ description: entry.description, inputSchema: passthroughToolSchema(entry.schema) }),
+  ] as const;
+  const extras = request.extraTools ?? [];
+  const tools = Object.fromEntries([
+    ...extras.filter((entry) => entry.order === 'before').map(toToolEntry),
+    toToolEntry(request),
+    ...extras.filter((entry) => entry.order === 'after').map(toToolEntry),
+  ]);
+  const userMessage: ModelMessage = { role: 'user', content: request.prompt };
   const result = await callGenerateTextWithRetries(options, {
     system: request.system,
-    prompt: request.prompt,
-    tools: {
-      [request.toolName]: tool({
-        description: request.description,
-        inputSchema: passthroughToolSchema(request.schema),
-      }),
-    },
+    ...(request.priorMessages != null
+      ? { messages: [...request.priorMessages, userMessage] }
+      : { prompt: request.prompt }),
+    tools,
     toolChoice: { type: 'tool', toolName: request.toolName },
   });
-  const calls = (result as { toolCalls?: Array<{ toolName: string; input?: unknown }> }).toolCalls ?? [];
+  const calls = (result as { toolCalls?: Array<{ toolName: string; toolCallId?: string; input?: unknown }> }).toolCalls ?? [];
   const call = calls.find((entry) => entry.toolName === request.toolName);
-  return call != null ? call.input ?? null : null;
+  if (call == null) {
+    return { input: null, conversation: null };
+  }
+  const toolCallId = call.toolCallId ?? `call_${request.toolName}`;
+  const conversation: ModelMessage[] = [
+    ...(request.priorMessages ?? []),
+    userMessage,
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId, toolName: request.toolName, input: call.input ?? {} }] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId, toolName: request.toolName, output: { type: 'json', value: { received: true } } }] },
+  ];
+  return { input: call.input ?? null, conversation };
 }
 
 export function formatZodIssues(error: z.ZodError): string {
